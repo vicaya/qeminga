@@ -808,9 +808,6 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
                 "{name} must not retain stale or overstated wording {stale:?}"
             );
         }
-        if let Err(err) = check_handoff_paragraphs(name, text) {
-            panic!("{err}");
-        }
         // Guard the #79 verification paragraph itself (not just incidental
         // occurrences elsewhere in the file) for both architectures, the
         // canonical evidence reference, and the native-suite vs. disposable-
@@ -833,6 +830,105 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "{name} #79 verification paragraph must distinguish disposable-guest installed-unit inspection from native suite checks: {verify_para}"
         );
     }
+
+    // Check each document's labeled channel-handoff passage(s) individually
+    // (by heading, list label, or table row) so neighboring list items or
+    // unrelated paragraphs can neither mask an omission nor false-positive.
+    let readme_running = extract_markdown_section(&readme, "## Running").unwrap();
+    let readme_handoff =
+        extract_markdown_paragraph(&readme_running, "The daemon starts as root").unwrap();
+    check_handoff_passage("README.md", "## Running", &readme_handoff, true).unwrap();
+
+    let s59_row = extract_markdown_table_row(
+        s59,
+        "| Authority of a compromised parser vs. executor process",
+    )
+    .unwrap();
+    check_handoff_passage("docs/design.md", "§5.9 authority table row", &s59_row, true).unwrap();
+
+    let s59_separated =
+        extract_markdown_list_item(s59, "- **Separated host channel and guest-file reads:**")
+            .unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§5.9 Separated host channel and guest-file reads",
+        &s59_separated,
+        true,
+    )
+    .unwrap();
+
+    let s59_status = extract_markdown_paragraph(
+        s59,
+        "**Parser-to-executor isolation design and verification status",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§5.9 isolation verification status",
+        &s59_status,
+        false,
+    )
+    .unwrap();
+
+    let s83 = extract_markdown_section(&design, "### 8.3 Device Node Permissions").unwrap();
+    let s83_handoff = extract_markdown_paragraph(&s83, "The daemon's first open attempt").unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§8.3 Device Node Permissions",
+        &s83_handoff,
+        false,
+    )
+    .unwrap();
+
+    let pkg_udev_row =
+        extract_markdown_table_row(&packaging, "| `udev/99-qeminga.rules` |").unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "udev/99-qeminga.rules table row",
+        &pkg_udev_row,
+        false,
+    )
+    .unwrap();
+
+    let pkg_inventory = extract_markdown_section(
+        &packaging,
+        "### Writable object inventory (packaged CVM service)",
+    )
+    .unwrap();
+    let pkg_startup =
+        extract_markdown_list_item(&pkg_inventory, "- `ExecStart=/usr/bin/qeminga`").unwrap();
+    for needle in ["fd 4", "fd 5", "readiness pipe"] {
+        assert!(
+            pkg_startup.contains(needle),
+            "packaging/README.md ExecStart startup inventory item must mention {needle:?}: {pkg_startup}"
+        );
+    }
+    let pkg_port = extract_markdown_list_item(
+        &pkg_inventory,
+        "- `/dev/virtio-ports/org.qemu.guest_agent.0`",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "writable inventory virtio port item",
+        &pkg_port,
+        false,
+    )
+    .unwrap();
+
+    let pkg_separated = extract_markdown_list_item(
+        &packaging,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "Separated host channel and guest-file reads",
+        &pkg_separated,
+        true,
+    )
+    .unwrap();
+
     assert!(
         design.contains("parser_rules"),
         "docs/design.md must reference `parser_rules` for the full per-architecture parser seccomp allowlist"
@@ -852,90 +948,309 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn check_handoff_paragraphs(name: &str, text: &str) -> Result<(), String> {
-    let handoff_paras: Vec<String> = text
-        .split("\n\n")
-        .map(normalize_ws)
-        .filter(|p| p.contains("fresh open"))
-        .collect();
-    if handoff_paras.is_empty() {
-        return Err(format!(
-            "{name} must have a channel-handoff paragraph describing \"fresh open\""
-        ));
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn markdown_heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        Some(hashes)
+    } else {
+        None
     }
-    for para in &handoff_paras {
-        for needle in ["fd 4", "same descriptor", "SCM_RIGHTS"] {
-            if !para.contains(needle) {
+}
+
+fn is_list_item_start(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
+}
+
+fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> {
+    let target_level = markdown_heading_level(heading)
+        .ok_or_else(|| format!("invalid Markdown heading {heading:?}"))?;
+    let lines: Vec<&str> = doc.lines().collect();
+    let mut in_fence = false;
+    let mut matches = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && line.trim() == heading.trim() {
+            matches.push(idx);
+        }
+    }
+    let [start] = matches.as_slice() else {
+        return Err(format!(
+            "expected exactly 1 heading {heading:?}, found {}",
+            matches.len()
+        ));
+    };
+    let mut out = Vec::new();
+    let mut body_fence = false;
+    for line in &lines[start + 1..] {
+        if is_fence_line(line) {
+            body_fence = !body_fence;
+            out.push(*line);
+            continue;
+        }
+        if !body_fence && markdown_heading_level(line).is_some_and(|lvl| lvl <= target_level) {
+            break;
+        }
+        out.push(*line);
+    }
+    Ok(out.join("\n"))
+}
+
+fn extract_markdown_block(doc: &str, kind: &str, prefix: &str) -> Result<String, String> {
+    let lines: Vec<&str> = doc.lines().collect();
+    let mut in_fence = false;
+    let mut matches = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && line.trim_start().starts_with(prefix) {
+            matches.push(idx);
+        }
+    }
+    let [start] = matches.as_slice() else {
+        return Err(format!(
+            "expected exactly 1 {kind} starting with {prefix:?}, found {}",
+            matches.len()
+        ));
+    };
+    let mut out = vec![lines[*start]];
+    for line in &lines[start + 1..] {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || is_fence_line(line)
+            || markdown_heading_level(line).is_some()
+            || trimmed.starts_with('|')
+            || is_list_item_start(trimmed)
+        {
+            break;
+        }
+        out.push(*line);
+    }
+    Ok(normalize_ws(&out.join(" ")))
+}
+
+fn extract_markdown_paragraph(doc: &str, prefix: &str) -> Result<String, String> {
+    extract_markdown_block(doc, "paragraph", prefix)
+}
+
+fn extract_markdown_list_item(doc: &str, label: &str) -> Result<String, String> {
+    extract_markdown_block(doc, "list item", label)
+}
+
+fn extract_markdown_table_row(doc: &str, row_prefix: &str) -> Result<String, String> {
+    let mut in_fence = false;
+    let mut matches = Vec::new();
+    for line in doc.lines() {
+        if is_fence_line(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && line.trim_start().starts_with(row_prefix) {
+            matches.push(line);
+        }
+    }
+    let [row] = matches.as_slice() else {
+        return Err(format!(
+            "expected exactly 1 table row starting with {row_prefix:?}, found {}",
+            matches.len()
+        ));
+    };
+    Ok(normalize_ws(row))
+}
+
+fn check_handoff_passage(
+    doc_name: &str,
+    passage_name: &str,
+    passage: &str,
+    require_readiness_pipe: bool,
+) -> Result<(), String> {
+    for needle in ["fd 4", "same descriptor", "fresh open", "SCM_RIGHTS"] {
+        if !passage.contains(needle) {
+            return Err(format!(
+                "{doc_name} ({passage_name}) must document {needle:?}: {passage}"
+            ));
+        }
+    }
+    if require_readiness_pipe {
+        for needle in ["fd 5", "readiness pipe"] {
+            if !passage.contains(needle) {
                 return Err(format!(
-                    "{name} channel-handoff paragraph must pair \"fresh open\" with {needle:?}: {para}"
+                    "{doc_name} ({passage_name}) must document {needle:?}: {passage}"
                 ));
             }
         }
-    }
-    if !handoff_paras
-        .iter()
-        .any(|p| p.contains("fd 5") && p.contains("readiness pipe"))
-    {
-        return Err(format!(
-            "{name} must have a channel-handoff paragraph documenting both \"fd 5\" and \"readiness pipe\""
-        ));
     }
     Ok(())
 }
 
 #[test]
-fn handoff_doc_guard_rejects_missing_clean_reconnect_or_fresh_open() {
-    let readme = read("README.md");
+fn handoff_doc_guard_limits_checks_to_labeled_passages() {
+    // 1. Adjacent list items without blank lines (matching packaging/README.md):
+    //    putting "same descriptor" or "fresh open" in a neighboring list item
+    //    must not satisfy the handoff item, and an unrelated paragraph talking
+    //    about a fresh open of an ordinary file must not false-positive.
+    let valid_list_doc = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* At startup the parser
+    inherits fd 4 plus a transient readiness pipe on fd 5; clean disconnect
+    drains and resumes on the same descriptor, while a deferred open or
+    transport-reset fresh open uses SCM_RIGHTS over IPC_FD (3).
+  - *Ordinary file writes:* The parser has no filesystem syscalls.
+
+Unrelated note: a fresh open of an ordinary file checks permissions.
+";
+    let sep = extract_markdown_list_item(
+        valid_list_doc,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
     assert!(
-        check_handoff_paragraphs("README.md", &readme).is_ok(),
-        "current README.md must satisfy the channel-handoff paragraph guard"
+        !sep.contains("Ordinary file writes"),
+        "list-item extraction must stop before the next sibling bullet: {sep}"
+    );
+    check_handoff_passage("fixture.md", "separated", &sep, true)
+        .expect("valid handoff list item with unrelated fresh-open note must pass");
+
+    let leaked_to_neighbor = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* At startup the parser
+    inherits fd 4 plus a transient readiness pipe on fd 5; a deferred open or
+    transport-reset fresh open uses SCM_RIGHTS over IPC_FD (3).
+  - *Ordinary file writes:* Reuses the same descriptor for the marker dir.
+";
+    let sep_leaked = extract_markdown_list_item(
+        leaked_to_neighbor,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must still be extracted");
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_leaked, true).is_err(),
+        "putting \"same descriptor\" in the neighboring list item must not satisfy the handoff check"
     );
 
-    // Stripping the clean-reconnect ("same descriptor") explanation while
-    // retaining "fresh open" (both directly and with an unrelated decoy
-    // paragraph mentioning "same descriptor") must be caught.
-    let missing_same_desc = readme.replace(
-        "When a host controller disconnects while the\nvirtio port stays open and drains cleanly, the parser resumes the next session\non the same descriptor; ",
-        "",
-    );
-    assert_ne!(
-        missing_same_desc, readme,
-        "test fixture mutation must match README.md clean-reconnect clause"
-    );
+    let missing_fresh_in_item = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* Inherits fd 4 and readiness
+    pipe fd 5; resumes on the same descriptor or uses SCM_RIGHTS.
+  - *Ordinary file writes:* Performs a fresh open of the marker file.
+";
+    let sep_no_fresh = extract_markdown_list_item(
+        missing_fresh_in_item,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
     assert!(
-        check_handoff_paragraphs("README.md", &missing_same_desc).is_err(),
-        "guard must reject a handoff paragraph that drops clean same-descriptor reconnect"
-    );
-    let with_decoy =
-        format!("{missing_same_desc}\n\nUnrelated paragraph mentioning same descriptor.");
-    assert!(
-        check_handoff_paragraphs("README.md", &with_decoy).is_err(),
-        "guard must not be satisfied by an unrelated paragraph mentioning same descriptor"
+        check_handoff_passage("fixture.md", "separated", &sep_no_fresh, true).is_err(),
+        "putting \"fresh open\" in the neighboring list item must not satisfy the handoff check"
     );
 
-    // Stripping "fresh open" while leaving "same descriptor" must be caught.
-    let missing_fresh_open = readme.replace("fresh open", "reopen");
+    let missing_fd5 = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* Inherits fd 4; clean
+    disconnect resumes on the same descriptor, while a fresh open uses
+    SCM_RIGHTS.
+";
+    let sep_no_fd5 = extract_markdown_list_item(
+        missing_fd5,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
     assert!(
-        check_handoff_paragraphs("README.md", &missing_fresh_open).is_err(),
-        "guard must reject a handoff paragraph that drops the fresh-open distinction"
+        check_handoff_passage("fixture.md", "separated", &sep_no_fd5, true).is_err(),
+        "dropping fd 5 / readiness pipe must fail when readiness pipe is required"
+    );
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_no_fd5, false).is_ok(),
+        "readiness pipe is optional when require_readiness_pipe is false"
     );
 
-    // Stripping the transient readiness pipe (fd 5) from the handoff paragraph
-    // must be caught even when the rest of the handoff paragraph stays intact.
-    let missing_fd5 = readme.replace("fd 5", "a pipe");
+    // 2. Table row extraction isolates one row from adjacent rows.
+    let table_doc = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4, resumes on the same descriptor, or passes a fresh open via SCM_RIGHTS. |
+| `other.conf` | Unrelated row. |
+";
+    let row = extract_markdown_table_row(table_doc, "| `udev/99-qeminga.rules` |")
+        .expect("udev row must be extracted");
+    check_handoff_passage("fixture.md", "udev row", &row, false)
+        .expect("valid table row must pass");
+
+    let table_leaked = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4 or passes a fresh open via SCM_RIGHTS. |
+| `other.conf` | Mentions same descriptor in a neighboring row. |
+";
+    let row_leaked = extract_markdown_table_row(table_leaked, "| `udev/99-qeminga.rules` |")
+        .expect("udev row must be extracted");
     assert!(
-        check_handoff_paragraphs("README.md", &missing_fd5).is_err(),
-        "guard must reject a doc that drops fd 5 from its startup handoff paragraph"
+        check_handoff_passage("fixture.md", "udev row", &row_leaked, false).is_err(),
+        "putting \"same descriptor\" in a neighboring table row must not satisfy the udev row check"
     );
 
-    // An unrelated paragraph mentioning "same descriptor" in an otherwise valid
-    // doc must not cause a false positive.
-    let valid_with_unrelated = format!(
-        "{readme}\n\nUnrelated section noting the executor reuses the same descriptor for its marker directory."
+    // 3. Heading + wrapped prose paragraph ignores line wrapping and stops at
+    //    the paragraph boundary (ignoring fences and following paragraphs).
+    let section_doc = "\
+## Running
+
+```sh
+# fake comment inside fence
+The daemon starts as root (fenced decoy)
+```
+
+The daemon starts as root and passes fd 4 plus
+the readiness pipe fd 5; clean disconnect resumes on
+the same descriptor, while a deferred or transport-reset
+fresh open uses SCM_RIGHTS.
+
+## Other
+
+A fresh open of an ordinary file checks permissions.
+";
+    let section = extract_markdown_section(section_doc, "## Running")
+        .expect("## Running section must be extracted");
+    let para = extract_markdown_paragraph(&section, "The daemon starts as root")
+        .expect("Running handoff paragraph must be extracted");
+    check_handoff_passage("fixture.md", "## Running", &para, true)
+        .expect("wrapped paragraph must pass regardless of line breaks");
+
+    let section_rewrapped = section_doc.replace(
+        "resumes on\nthe same descriptor",
+        "resumes on the\nsame descriptor",
     );
+    let sec2 = extract_markdown_section(&section_rewrapped, "## Running").unwrap();
+    let para2 = extract_markdown_paragraph(&sec2, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para2, true)
+        .expect("rewrapping words across lines must not break the guard");
+
+    let section_leaked = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+
+Follow-up paragraph mentioning same descriptor.
+";
+    let sec3 = extract_markdown_section(section_leaked, "## Running").unwrap();
+    let para3 = extract_markdown_paragraph(&sec3, "The daemon starts as root").unwrap();
     assert!(
-        check_handoff_paragraphs("README.md", &valid_with_unrelated).is_ok(),
-        "unrelated paragraph mentioning same descriptor must not false-positive"
+        check_handoff_passage("fixture.md", "## Running", &para3, true).is_err(),
+        "putting \"same descriptor\" in a following paragraph must not satisfy the handoff paragraph"
     );
 }
 

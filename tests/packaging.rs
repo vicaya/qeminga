@@ -481,7 +481,6 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     let s59 = &design[s59_start..s59_end];
 
     let readme = read("README.md");
-    let normalize_ws = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
 
     // 1. Compare unit filesystem-confinement settings against docs/design.md
     //    §5.9, packaging/README.md (specifically the compromised-parser
@@ -781,6 +780,7 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "601",
             "fd 4",
             "fd 5",
+            "same descriptor",
             "fresh open",
             "SCM_RIGHTS",
             "#79",
@@ -830,6 +830,105 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "{name} #79 verification paragraph must distinguish disposable-guest installed-unit inspection from native suite checks: {verify_para}"
         );
     }
+
+    // Check each document's labeled channel-handoff passage(s) individually
+    // (by heading, list label, or table row) so neighboring list items or
+    // unrelated paragraphs can neither mask an omission nor false-positive.
+    let readme_running = extract_markdown_section(&readme, "## Running").unwrap();
+    let readme_handoff =
+        extract_markdown_paragraph(&readme_running, "The daemon starts as root").unwrap();
+    check_handoff_passage("README.md", "## Running", &readme_handoff, true).unwrap();
+
+    let s59_row = extract_markdown_table_row(
+        s59,
+        "| Authority of a compromised parser vs. executor process",
+    )
+    .unwrap();
+    check_handoff_passage("docs/design.md", "§5.9 authority table row", &s59_row, true).unwrap();
+
+    let s59_separated =
+        extract_markdown_list_item(s59, "- **Separated host channel and guest-file reads:**")
+            .unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§5.9 Separated host channel and guest-file reads",
+        &s59_separated,
+        true,
+    )
+    .unwrap();
+
+    let s59_status = extract_markdown_paragraph(
+        s59,
+        "**Parser-to-executor isolation design and verification status",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§5.9 isolation verification status",
+        &s59_status,
+        false,
+    )
+    .unwrap();
+
+    let s83 = extract_markdown_section(&design, "### 8.3 Device Node Permissions").unwrap();
+    let s83_handoff = extract_markdown_paragraph(&s83, "The daemon's first open attempt").unwrap();
+    check_handoff_passage(
+        "docs/design.md",
+        "§8.3 Device Node Permissions",
+        &s83_handoff,
+        false,
+    )
+    .unwrap();
+
+    let pkg_udev_row =
+        extract_markdown_table_row(&packaging, "| `udev/99-qeminga.rules` |").unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "udev/99-qeminga.rules table row",
+        &pkg_udev_row,
+        false,
+    )
+    .unwrap();
+
+    let pkg_inventory = extract_markdown_section(
+        &packaging,
+        "### Writable object inventory (packaged CVM service)",
+    )
+    .unwrap();
+    let pkg_startup =
+        extract_markdown_list_item(&pkg_inventory, "- `ExecStart=/usr/bin/qeminga`").unwrap();
+    for needle in ["fd 4", "fd 5", "readiness pipe"] {
+        assert!(
+            pkg_startup.contains(needle),
+            "packaging/README.md ExecStart startup inventory item must mention {needle:?}: {pkg_startup}"
+        );
+    }
+    let pkg_port = extract_markdown_list_item(
+        &pkg_inventory,
+        "- `/dev/virtio-ports/org.qemu.guest_agent.0`",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "writable inventory virtio port item",
+        &pkg_port,
+        false,
+    )
+    .unwrap();
+
+    let pkg_separated = extract_markdown_list_item(
+        &packaging,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .unwrap();
+    check_handoff_passage(
+        "packaging/README.md",
+        "Separated host channel and guest-file reads",
+        &pkg_separated,
+        true,
+    )
+    .unwrap();
+
     assert!(
         design.contains("parser_rules"),
         "docs/design.md must reference `parser_rules` for the full per-architecture parser seccomp allowlist"
@@ -843,6 +942,748 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "{name} must document \"channel_port_name\" for the production parser/executor split"
         );
     }
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownBlockKind {
+    Paragraph,
+    ListItem,
+    TableRow,
+}
+
+fn update_fence_state(open_fence: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return open_fence.is_some();
+    };
+    if let Some((open_ch, open_len)) = *open_fence {
+        if first == open_ch {
+            let run_len = trimmed.bytes().take_while(|&b| b == open_ch).count();
+            if run_len >= open_len && trimmed[run_len..].trim().is_empty() {
+                *open_fence = None;
+            }
+        }
+        return true;
+    }
+    if first == b'`' || first == b'~' {
+        let run_len = trimmed.bytes().take_while(|&b| b == first).count();
+        if run_len >= 3 && (first == b'~' || !trimmed[run_len..].contains('`')) {
+            *open_fence = Some((first, run_len));
+            return true;
+        }
+    }
+    false
+}
+
+fn markdown_heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes)
+        && matches!(
+            trimmed.as_bytes().get(hashes),
+            None | Some(b' ') | Some(b'\t')
+        )
+    {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(&marker) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(marker, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b == marker {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_underline(trimmed: &str) -> bool {
+    let s = trimmed.trim_end();
+    !s.is_empty() && (s.bytes().all(|b| b == b'=') || s.bytes().all(|b| b == b'-'))
+}
+
+fn is_blockquote_line(trimmed: &str) -> bool {
+    trimmed.starts_with('>')
+}
+
+fn is_unordered_list_item(trimmed: &str, require_content: bool) -> bool {
+    if let Some(rest) = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))
+        .or_else(|| trimmed.strip_prefix('+'))
+    {
+        if require_content {
+            return (rest.starts_with(' ') || rest.starts_with('\t')) && !rest.trim().is_empty();
+        }
+        return rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t');
+    }
+    false
+}
+
+fn is_list_item_start(trimmed: &str) -> bool {
+    if is_unordered_list_item(trimmed, false) {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits) {
+        let rest = &trimmed[digits..];
+        if let Some(after_delim) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            return after_delim.is_empty()
+                || after_delim.starts_with(' ')
+                || after_delim.starts_with('\t');
+        }
+    }
+    false
+}
+
+/// Per CommonMark / GFM §5.2, only a non-empty unordered list item or an
+/// ordered list item starting with `1.` / `1)` can interrupt an open paragraph
+/// (so a wrapped numeral such as `600) ...` stays part of the paragraph).
+fn is_list_item_interrupt(trimmed: &str) -> bool {
+    if is_unordered_list_item(trimmed, true) {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("1.")
+        .or_else(|| trimmed.strip_prefix("1)"))
+    {
+        return (rest.starts_with(' ') || rest.starts_with('\t')) && !rest.trim().is_empty();
+    }
+    false
+}
+
+fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return Some(j);
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn has_closing_backticks_in_block(
+    lines: &[&str],
+    line_idx: usize,
+    byte_offset: usize,
+    ticks: usize,
+) -> bool {
+    if find_closing_backticks(&lines[line_idx][byte_offset..], ticks).is_some() {
+        return true;
+    }
+    for next_line in &lines[line_idx + 1..] {
+        let trimmed = next_line.trim_start();
+        let mut probe_fence = None;
+        if trimmed.is_empty()
+            || update_fence_state(&mut probe_fence, next_line)
+            || markdown_heading_level(next_line).is_some()
+            || is_thematic_break(trimmed)
+            || is_setext_underline(trimmed)
+            || is_blockquote_line(trimmed)
+            || trimmed.starts_with('|')
+            || is_list_item_interrupt(trimmed)
+        {
+            return false;
+        }
+        if find_closing_backticks(next_line, ticks).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip Markdown HTML comments (`<!-- ... -->`) outside fenced code blocks and
+/// inline backtick code spans (including multiline code spans within a block)
+/// so checks only inspect visible rendered text. Standalone line-start comments
+/// (CommonMark Type 2 HTML blocks) emit a blank line to preserve block
+/// separation between adjacent paragraphs.
+fn strip_markdown_html_comments(doc: &str) -> String {
+    let lines: Vec<&str> = doc.lines().collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut open_fence = None;
+    let mut in_comment: Option<bool> = None;
+    let mut in_code_span: Option<usize> = None;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        if in_comment.is_none()
+            && in_code_span.is_none()
+            && update_fence_state(&mut open_fence, line)
+        {
+            out_lines.push((*line).to_owned());
+            continue;
+        }
+        let mut buf = String::new();
+        let mut i = 0;
+        let mut saw_standalone_comment = false;
+        while i < line.len() {
+            if let Some(ticks) = in_code_span {
+                if let Some(rel_close) = find_closing_backticks(&line[i..], ticks) {
+                    let end = i + rel_close + ticks;
+                    buf.push_str(&line[i..end]);
+                    i = end;
+                    in_code_span = None;
+                } else {
+                    buf.push_str(&line[i..]);
+                    i = line.len();
+                }
+            } else if let Some(started_at_line_start) = in_comment {
+                if let Some(rel_end) = line[i..].find("-->") {
+                    i += rel_end + 3;
+                    in_comment = None;
+                    if started_at_line_start && buf.trim().is_empty() && line[i..].trim().is_empty()
+                    {
+                        saw_standalone_comment = true;
+                    } else if !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
+                        buf.push(' ');
+                    }
+                } else {
+                    i = line.len();
+                }
+            } else if line.as_bytes()[i] == b'`' {
+                let ticks = line.as_bytes()[i..]
+                    .iter()
+                    .take_while(|&&b| b == b'`')
+                    .count();
+                buf.push_str(&line[i..i + ticks]);
+                i += ticks;
+                if has_closing_backticks_in_block(&lines, line_idx, i, ticks) {
+                    in_code_span = Some(ticks);
+                }
+            } else if line[i..].starts_with("<!--") {
+                let started_at_line_start = buf.trim().is_empty();
+                in_comment = Some(started_at_line_start);
+                i += 4;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                buf.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if saw_standalone_comment {
+            out_lines.push(String::new());
+        } else if let Some(started_at_line_start) = in_comment {
+            if !buf.trim().is_empty() {
+                out_lines.push(buf);
+            } else if started_at_line_start {
+                out_lines.push(String::new());
+            }
+        } else {
+            out_lines.push(buf);
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn split_markdown_blocks(doc: &str) -> Vec<(MarkdownBlockKind, String)> {
+    let visible = strip_markdown_html_comments(doc);
+    let mut blocks = Vec::new();
+    let mut current: Option<(MarkdownBlockKind, Vec<&str>)> = None;
+    let mut open_fence = None;
+
+    let flush = |current: &mut Option<(MarkdownBlockKind, Vec<&str>)>,
+                 blocks: &mut Vec<(MarkdownBlockKind, String)>| {
+        if let Some((kind, lines)) = current.take() {
+            let text = normalize_ws(&lines.join(" "));
+            if !text.is_empty() {
+                blocks.push((kind, text));
+            }
+        }
+    };
+
+    for line in visible.lines() {
+        if update_fence_state(&mut open_fence, line) {
+            flush(&mut current, &mut blocks);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || markdown_heading_level(line).is_some()
+            || is_thematic_break(trimmed)
+            || is_setext_underline(trimmed)
+            || is_blockquote_line(trimmed)
+        {
+            flush(&mut current, &mut blocks);
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            flush(&mut current, &mut blocks);
+            blocks.push((MarkdownBlockKind::TableRow, normalize_ws(line)));
+            continue;
+        }
+        let starts_list = if current.is_some() {
+            is_list_item_interrupt(trimmed)
+        } else {
+            is_list_item_start(trimmed)
+        };
+        if starts_list {
+            flush(&mut current, &mut blocks);
+            current = Some((MarkdownBlockKind::ListItem, vec![line]));
+            continue;
+        }
+        match &mut current {
+            Some((_, lines)) => lines.push(line),
+            None => current = Some((MarkdownBlockKind::Paragraph, vec![line])),
+        }
+    }
+    flush(&mut current, &mut blocks);
+    blocks
+}
+
+fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> {
+    let target_level = markdown_heading_level(heading)
+        .ok_or_else(|| format!("invalid Markdown heading {heading:?}"))?;
+    let visible = strip_markdown_html_comments(doc);
+    let lines: Vec<&str> = visible.lines().collect();
+    let mut open_fence = None;
+    let mut matches = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if update_fence_state(&mut open_fence, line) {
+            continue;
+        }
+        if line.trim() == heading.trim() {
+            matches.push(idx);
+        }
+    }
+    let [start] = matches.as_slice() else {
+        return Err(format!(
+            "expected exactly 1 heading {heading:?}, found {}",
+            matches.len()
+        ));
+    };
+    let mut out = Vec::new();
+    let mut body_fence = None;
+    for line in &lines[start + 1..] {
+        if update_fence_state(&mut body_fence, line) {
+            out.push(*line);
+            continue;
+        }
+        if markdown_heading_level(line).is_some_and(|lvl| lvl <= target_level) {
+            break;
+        }
+        out.push(*line);
+    }
+    Ok(out.join("\n"))
+}
+
+fn extract_markdown_block(
+    doc: &str,
+    want_kind: MarkdownBlockKind,
+    kind_name: &str,
+    prefix: &str,
+) -> Result<String, String> {
+    let norm_prefix = normalize_ws(prefix);
+    let matches: Vec<String> = split_markdown_blocks(doc)
+        .into_iter()
+        .filter(|(kind, text)| *kind == want_kind && text.starts_with(&norm_prefix))
+        .map(|(_, text)| text)
+        .collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 {kind_name} starting with {norm_prefix:?}, found {}",
+            matches.len()
+        ));
+    }
+    Ok(matches.into_iter().next().unwrap())
+}
+
+fn extract_markdown_paragraph(doc: &str, prefix: &str) -> Result<String, String> {
+    extract_markdown_block(doc, MarkdownBlockKind::Paragraph, "paragraph", prefix)
+}
+
+fn extract_markdown_list_item(doc: &str, label: &str) -> Result<String, String> {
+    extract_markdown_block(doc, MarkdownBlockKind::ListItem, "list item", label)
+}
+
+fn extract_markdown_table_row(doc: &str, row_prefix: &str) -> Result<String, String> {
+    extract_markdown_block(doc, MarkdownBlockKind::TableRow, "table row", row_prefix)
+}
+
+fn check_handoff_passage(
+    doc_name: &str,
+    passage_name: &str,
+    passage: &str,
+    require_readiness_pipe: bool,
+) -> Result<(), String> {
+    for needle in ["fd 4", "same descriptor", "fresh open", "SCM_RIGHTS"] {
+        if !passage.contains(needle) {
+            return Err(format!(
+                "{doc_name} ({passage_name}) must document {needle:?}: {passage}"
+            ));
+        }
+    }
+    if require_readiness_pipe {
+        for needle in ["fd 5", "readiness pipe"] {
+            if !passage.contains(needle) {
+                return Err(format!(
+                    "{doc_name} ({passage_name}) must document {needle:?}: {passage}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn handoff_doc_guard_limits_checks_to_labeled_passages() {
+    // 1. Adjacent list items without blank lines (matching packaging/README.md):
+    //    putting "same descriptor" or "fresh open" in a neighboring list item
+    //    must not satisfy the handoff item, and an unrelated paragraph talking
+    //    about a fresh open of an ordinary file must not false-positive.
+    let valid_list_doc = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* At startup the parser
+    inherits fd 4 plus a transient readiness pipe on fd 5; clean disconnect
+    drains and resumes on the same descriptor, while a deferred open or
+    transport-reset fresh open uses SCM_RIGHTS over IPC_FD (3).
+  - *Ordinary file writes:* The parser has no filesystem syscalls.
+
+Unrelated note: a fresh open of an ordinary file checks permissions.
+";
+    let sep = extract_markdown_list_item(
+        valid_list_doc,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
+    assert!(
+        !sep.contains("Ordinary file writes"),
+        "list-item extraction must stop before the next sibling bullet: {sep}"
+    );
+    check_handoff_passage("fixture.md", "separated", &sep, true)
+        .expect("valid handoff list item with unrelated fresh-open note must pass");
+
+    let leaked_to_neighbor = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* At startup the parser
+    inherits fd 4 plus a transient readiness pipe on fd 5; a deferred open or
+    transport-reset fresh open uses SCM_RIGHTS over IPC_FD (3).
+  - *Ordinary file writes:* Reuses the same descriptor for the marker dir.
+";
+    let sep_leaked = extract_markdown_list_item(
+        leaked_to_neighbor,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must still be extracted");
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_leaked, true).is_err(),
+        "putting \"same descriptor\" in the neighboring list item must not satisfy the handoff check"
+    );
+
+    let missing_fresh_in_item = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* Inherits fd 4 and readiness
+    pipe fd 5; resumes on the same descriptor or uses SCM_RIGHTS.
+  - *Ordinary file writes:* Performs a fresh open of the marker file.
+";
+    let sep_no_fresh = extract_markdown_list_item(
+        missing_fresh_in_item,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_no_fresh, true).is_err(),
+        "putting \"fresh open\" in the neighboring list item must not satisfy the handoff check"
+    );
+
+    let missing_fd5 = "\
+- **Two-process parser/executor authority (both profiles):**
+  - *Separated host channel and guest-file reads:* Inherits fd 4; clean
+    disconnect resumes on the same descriptor, while a fresh open uses
+    SCM_RIGHTS.
+";
+    let sep_no_fd5 = extract_markdown_list_item(
+        missing_fd5,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("labeled handoff list item must be extracted");
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_no_fd5, true).is_err(),
+        "dropping fd 5 / readiness pipe must fail when readiness pipe is required"
+    );
+    assert!(
+        check_handoff_passage("fixture.md", "separated", &sep_no_fd5, false).is_ok(),
+        "readiness pipe is optional when require_readiness_pipe is false"
+    );
+
+    // 2. Table row extraction isolates one row from adjacent rows.
+    let table_doc = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4, resumes on the same descriptor, or passes a fresh open via SCM_RIGHTS. |
+| `other.conf` | Unrelated row. |
+";
+    let row = extract_markdown_table_row(table_doc, "| `udev/99-qeminga.rules` |")
+        .expect("udev row must be extracted");
+    check_handoff_passage("fixture.md", "udev row", &row, false)
+        .expect("valid table row must pass");
+
+    let table_leaked = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4 or passes a fresh open via SCM_RIGHTS. |
+| `other.conf` | Mentions same descriptor in a neighboring row. |
+";
+    let row_leaked = extract_markdown_table_row(table_leaked, "| `udev/99-qeminga.rules` |")
+        .expect("udev row must be extracted");
+    assert!(
+        check_handoff_passage("fixture.md", "udev row", &row_leaked, false).is_err(),
+        "putting \"same descriptor\" in a neighboring table row must not satisfy the udev row check"
+    );
+
+    // 3. Heading + wrapped prose paragraph ignores line wrapping and stops at
+    //    the paragraph boundary (ignoring fences and following paragraphs).
+    let section_doc = "\
+## Running
+
+```sh
+# fake comment inside fence
+The daemon starts as root (fenced decoy)
+```
+
+The daemon starts as root and passes fd 4 plus
+the readiness pipe fd 5; clean disconnect resumes on
+the same descriptor, while a deferred or transport-reset
+fresh open uses SCM_RIGHTS.
+
+## Other
+
+A fresh open of an ordinary file checks permissions.
+";
+    let section = extract_markdown_section(section_doc, "## Running")
+        .expect("## Running section must be extracted");
+    let para = extract_markdown_paragraph(&section, "The daemon starts as root")
+        .expect("Running handoff paragraph must be extracted");
+    check_handoff_passage("fixture.md", "## Running", &para, true)
+        .expect("wrapped paragraph must pass regardless of line breaks");
+
+    let section_rewrapped = section_doc.replace(
+        "resumes on\nthe same descriptor",
+        "resumes on the\nsame descriptor",
+    );
+    let sec2 = extract_markdown_section(&section_rewrapped, "## Running").unwrap();
+    let para2 = extract_markdown_paragraph(&sec2, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para2, true)
+        .expect("rewrapping words across lines must not break the guard");
+
+    // Soft wrap inside the selector prefix itself must still match the
+    // normalized paragraph (and list item).
+    let wrapped_in_prefix =
+        section_doc.replace("The daemon starts as root", "The daemon starts\nas root");
+    let sec_prefix_wrap = extract_markdown_section(&wrapped_in_prefix, "## Running").unwrap();
+    let para_prefix_wrap =
+        extract_markdown_paragraph(&sec_prefix_wrap, "The daemon starts as root")
+            .expect("soft wrap inside paragraph selector prefix must still match");
+    check_handoff_passage("fixture.md", "## Running", &para_prefix_wrap, true)
+        .expect("paragraph with soft-wrapped selector prefix must pass");
+
+    let wrapped_list_label = valid_list_doc.replace(
+        "- *Separated host channel and guest-file reads:*",
+        "- *Separated host channel\n    and guest-file reads:*",
+    );
+    let sep_wrapped_label = extract_markdown_list_item(
+        &wrapped_list_label,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("soft wrap inside list-item label must still match");
+    check_handoff_passage("fixture.md", "separated", &sep_wrapped_label, true)
+        .expect("list item with soft-wrapped label must pass");
+
+    let section_leaked = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+
+Follow-up paragraph mentioning same descriptor.
+";
+    let sec3 = extract_markdown_section(section_leaked, "## Running").unwrap();
+    let para3 = extract_markdown_paragraph(&sec3, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para3, true).is_err(),
+        "putting \"same descriptor\" in a following paragraph must not satisfy the handoff paragraph"
+    );
+
+    // Adjacent blockquote without a blank line is a separate GFM block and
+    // must not supply a missing requirement.
+    let adjacent_blockquote = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+> Clean reconnect resumes on the same descriptor.
+";
+    let sec_bq = extract_markdown_section(adjacent_blockquote, "## Running").unwrap();
+    let para_bq = extract_markdown_paragraph(&sec_bq, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_bq, true).is_err(),
+        "putting \"same descriptor\" in an adjacent blockquote must not satisfy the handoff paragraph"
+    );
+
+    // Adjacent `1)` ordered list item without a blank line is a separate GFM
+    // block and must not supply a missing requirement.
+    let adjacent_paren_list = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+1) Clean reconnect resumes on the same descriptor.
+";
+    let sec_ol = extract_markdown_section(adjacent_paren_list, "## Running").unwrap();
+    let para_ol = extract_markdown_paragraph(&sec_ol, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_ol, true).is_err(),
+        "putting \"same descriptor\" in an adjacent 1) ordered list item must not satisfy the handoff paragraph"
+    );
+
+    // Per CommonMark §5.2, a wrapped non-1 numeral (e.g. `600)`) does NOT
+    // interrupt an open paragraph.
+    let wrapped_numeral = "\
+## Running
+
+The daemon starts as root and splits into a privileged executor (UID/GID
+600) and parser; fd 4 and readiness pipe fd 5 are inherited, clean reconnect
+resumes on the same descriptor, and a fresh open uses SCM_RIGHTS.
+";
+    let sec_num = extract_markdown_section(wrapped_numeral, "## Running").unwrap();
+    let para_num = extract_markdown_paragraph(&sec_num, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_num, true)
+        .expect("wrapped non-1 numeral (600)) must remain part of the paragraph");
+
+    // 4. HTML comments (`<!-- ... -->`) are invisible in rendered Markdown and
+    //    must not satisfy the check — whether inline, multi-line, unclosed, or
+    //    in a table row — while standalone comment blocks still separate
+    //    adjacent paragraphs and literal backtick code spans stay visible.
+    let commented_out_clause = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5;
+<!-- when a host controller disconnects and drains cleanly, the parser resumes
+on the same descriptor; --> a deferred or transport-reset fresh open uses
+SCM_RIGHTS.
+";
+    let sec_comment = extract_markdown_section(commented_out_clause, "## Running").unwrap();
+    let para_comment =
+        extract_markdown_paragraph(&sec_comment, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_comment, true).is_err(),
+        "commented-out clean-reconnect clause must not satisfy the handoff check: {para_comment}"
+    );
+
+    let unclosed_comment = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS. <!-- resumes on the
+same descriptor
+";
+    let sec_unclosed = extract_markdown_section(unclosed_comment, "## Running").unwrap();
+    let para_unclosed =
+        extract_markdown_paragraph(&sec_unclosed, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_unclosed, true).is_err(),
+        "unclosed HTML comment must not satisfy the handoff check: {para_unclosed}"
+    );
+
+    let comment_between_paras = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+<!-- separator comment -->
+Following paragraph mentioning same descriptor.
+";
+    let sec_sep = extract_markdown_section(comment_between_paras, "## Running").unwrap();
+    let para_sep = extract_markdown_paragraph(&sec_sep, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_sep, true).is_err(),
+        "standalone HTML comment block must keep following paragraph separate: {para_sep}"
+    );
+
+    let commented_table_row = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4 <!-- resumes on the same descriptor --> or passes a fresh open via SCM_RIGHTS. |
+";
+    let row_commented =
+        extract_markdown_table_row(commented_table_row, "| `udev/99-qeminga.rules` |").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "udev row", &row_commented, false).is_err(),
+        "HTML comment inside a table row must not satisfy the handoff check: {row_commented}"
+    );
+
+    let inline_commented_clause = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; <!-- when
+a host controller disconnects cleanly, it resumes on the same descriptor; --> a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+";
+    let sec_inline = extract_markdown_section(inline_commented_clause, "## Running").unwrap();
+    let para_inline = extract_markdown_paragraph(&sec_inline, "The daemon starts as root").unwrap();
+    let err_inline = check_handoff_passage("fixture.md", "## Running", &para_inline, true)
+        .expect_err("mid-line multi-line HTML comment must hide the commented clause");
+    assert!(
+        err_inline.contains("same descriptor"),
+        "expected missing \"same descriptor\" error, got: {err_inline}"
+    );
+
+    let code_span_comment_syntax = "\
+## Running
+
+The daemon starts as root (ignoring `<!--` and `<!-- literal -->` tokens) and
+passes fd 4 plus the readiness pipe fd 5; clean disconnect resumes on the same
+descriptor, while a deferred or transport-reset fresh open uses SCM_RIGHTS.
+";
+    let sec_code = extract_markdown_section(code_span_comment_syntax, "## Running").unwrap();
+    let para_code = extract_markdown_paragraph(&sec_code, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_code, true)
+        .expect("backtick code span containing comment syntax must remain visible");
+
+    // A multiline inline code span wrapping after `<!--` must not be mistaken
+    // for an unclosed HTML comment that hides subsequent text.
+    let wrapped_code_span = "\
+## Running
+
+Note mentioning `<!--
+marker` before the handoff paragraph.
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; clean
+disconnect resumes on the same descriptor, while a deferred or transport-reset
+fresh open uses SCM_RIGHTS.
+
+Trailing claim: zero filesystem/ioctl/socket syscalls.
+";
+    let visible_wrapped = strip_markdown_html_comments(wrapped_code_span);
+    assert!(
+        visible_wrapped.contains("zero filesystem/ioctl/socket syscalls"),
+        "wrapped multiline code span containing `<!--` must not hide trailing text: {visible_wrapped}"
+    );
+    let sec_wrapped_code = extract_markdown_section(wrapped_code_span, "## Running").unwrap();
+    let para_wrapped_code =
+        extract_markdown_paragraph(&sec_wrapped_code, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_wrapped_code, true)
+        .expect("handoff paragraph after a wrapped multiline code span must remain visible");
 }
 
 #[test]

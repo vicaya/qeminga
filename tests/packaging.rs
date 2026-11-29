@@ -774,7 +774,8 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         ("packaging/README.md", &packaging),
         ("README.md", &readme),
     ] {
-        let norm = normalize_ws(text);
+        let visible = strip_markdown_html_comments(text);
+        let norm = normalize_ws(&visible);
         for needle in [
             "qeminga-parser",
             "601",
@@ -812,7 +813,7 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         // occurrences elsewhere in the file) for both architectures, the
         // canonical evidence reference, and the native-suite vs. disposable-
         // guest verification layers.
-        let verify_para = text
+        let verify_para = visible
             .split("\n\n")
             .map(normalize_ws)
             .find(|p| p.contains("#79") && p.contains("2c48ac3"))
@@ -1067,7 +1068,94 @@ fn is_list_item_interrupt(trimmed: &str) -> bool {
     false
 }
 
+fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return Some(j);
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Strip Markdown HTML comments (`<!-- ... -->`) outside fenced code blocks and
+/// inline backtick code spans so checks only inspect visible rendered text.
+/// Standalone line-start comments (CommonMark Type 2 HTML blocks) emit a blank
+/// line to preserve block separation between adjacent paragraphs.
+fn strip_markdown_html_comments(doc: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut open_fence = None;
+    let mut in_comment: Option<bool> = None;
+
+    for line in doc.lines() {
+        if in_comment.is_none() && update_fence_state(&mut open_fence, line) {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let mut buf = String::new();
+        let mut i = 0;
+        let mut saw_standalone_comment = false;
+        while i < line.len() {
+            if let Some(started_at_line_start) = in_comment {
+                if let Some(rel_end) = line[i..].find("-->") {
+                    i += rel_end + 3;
+                    in_comment = None;
+                    if started_at_line_start && buf.trim().is_empty() && line[i..].trim().is_empty()
+                    {
+                        saw_standalone_comment = true;
+                    } else if !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
+                        buf.push(' ');
+                    }
+                } else {
+                    i = line.len();
+                }
+            } else if line.as_bytes()[i] == b'`' {
+                let ticks = line.as_bytes()[i..]
+                    .iter()
+                    .take_while(|&&b| b == b'`')
+                    .count();
+                if let Some(rel_close) = find_closing_backticks(&line[i + ticks..], ticks) {
+                    let end = i + ticks + rel_close + ticks;
+                    buf.push_str(&line[i..end]);
+                    i = end;
+                } else {
+                    buf.push_str(&line[i..i + ticks]);
+                    i += ticks;
+                }
+            } else if line[i..].starts_with("<!--") {
+                let started_at_line_start = buf.trim().is_empty();
+                in_comment = Some(started_at_line_start);
+                i += 4;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                buf.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if saw_standalone_comment {
+            out_lines.push(String::new());
+        } else if let Some(started_at_line_start) = in_comment {
+            if !buf.trim().is_empty() {
+                out_lines.push(buf);
+            } else if started_at_line_start {
+                out_lines.push(String::new());
+            }
+        } else {
+            out_lines.push(buf);
+        }
+    }
+    out_lines.join("\n")
+}
+
 fn split_markdown_blocks(doc: &str) -> Vec<(MarkdownBlockKind, String)> {
+    let visible = strip_markdown_html_comments(doc);
     let mut blocks = Vec::new();
     let mut current: Option<(MarkdownBlockKind, Vec<&str>)> = None;
     let mut open_fence = None;
@@ -1082,7 +1170,7 @@ fn split_markdown_blocks(doc: &str) -> Vec<(MarkdownBlockKind, String)> {
         }
     };
 
-    for line in doc.lines() {
+    for line in visible.lines() {
         if update_fence_state(&mut open_fence, line) {
             flush(&mut current, &mut blocks);
             continue;
@@ -1124,7 +1212,8 @@ fn split_markdown_blocks(doc: &str) -> Vec<(MarkdownBlockKind, String)> {
 fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> {
     let target_level = markdown_heading_level(heading)
         .ok_or_else(|| format!("invalid Markdown heading {heading:?}"))?;
-    let lines: Vec<&str> = doc.lines().collect();
+    let visible = strip_markdown_html_comments(doc);
+    let lines: Vec<&str> = visible.lines().collect();
     let mut open_fence = None;
     let mut matches = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
@@ -1438,6 +1527,96 @@ resumes on the same descriptor, and a fresh open uses SCM_RIGHTS.
     let para_num = extract_markdown_paragraph(&sec_num, "The daemon starts as root").unwrap();
     check_handoff_passage("fixture.md", "## Running", &para_num, true)
         .expect("wrapped non-1 numeral (600)) must remain part of the paragraph");
+
+    // 4. HTML comments (`<!-- ... -->`) are invisible in rendered Markdown and
+    //    must not satisfy the check — whether inline, multi-line, unclosed, or
+    //    in a table row — while standalone comment blocks still separate
+    //    adjacent paragraphs and literal backtick code spans stay visible.
+    let commented_out_clause = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5;
+<!-- when a host controller disconnects and drains cleanly, the parser resumes
+on the same descriptor; --> a deferred or transport-reset fresh open uses
+SCM_RIGHTS.
+";
+    let sec_comment = extract_markdown_section(commented_out_clause, "## Running").unwrap();
+    let para_comment =
+        extract_markdown_paragraph(&sec_comment, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_comment, true).is_err(),
+        "commented-out clean-reconnect clause must not satisfy the handoff check: {para_comment}"
+    );
+
+    let unclosed_comment = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS. <!-- resumes on the
+same descriptor
+";
+    let sec_unclosed = extract_markdown_section(unclosed_comment, "## Running").unwrap();
+    let para_unclosed =
+        extract_markdown_paragraph(&sec_unclosed, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_unclosed, true).is_err(),
+        "unclosed HTML comment must not satisfy the handoff check: {para_unclosed}"
+    );
+
+    let comment_between_paras = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+<!-- separator comment -->
+Following paragraph mentioning same descriptor.
+";
+    let sec_sep = extract_markdown_section(comment_between_paras, "## Running").unwrap();
+    let para_sep = extract_markdown_paragraph(&sec_sep, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_sep, true).is_err(),
+        "standalone HTML comment block must keep following paragraph separate: {para_sep}"
+    );
+
+    let commented_table_row = "\
+| File | Purpose |
+|---|---|
+| `udev/99-qeminga.rules` | Inherits fd 4 <!-- resumes on the same descriptor --> or passes a fresh open via SCM_RIGHTS. |
+";
+    let row_commented =
+        extract_markdown_table_row(commented_table_row, "| `udev/99-qeminga.rules` |").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "udev row", &row_commented, false).is_err(),
+        "HTML comment inside a table row must not satisfy the handoff check: {row_commented}"
+    );
+
+    let inline_commented_clause = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; <!-- when
+a host controller disconnects cleanly, it resumes on the same descriptor; --> a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+";
+    let sec_inline = extract_markdown_section(inline_commented_clause, "## Running").unwrap();
+    let para_inline = extract_markdown_paragraph(&sec_inline, "The daemon starts as root").unwrap();
+    let err_inline = check_handoff_passage("fixture.md", "## Running", &para_inline, true)
+        .expect_err("mid-line multi-line HTML comment must hide the commented clause");
+    assert!(
+        err_inline.contains("same descriptor"),
+        "expected missing \"same descriptor\" error, got: {err_inline}"
+    );
+
+    let code_span_comment_syntax = "\
+## Running
+
+The daemon starts as root (ignoring `<!--` and `<!-- literal -->` tokens) and
+passes fd 4 plus the readiness pipe fd 5; clean disconnect resumes on the same
+descriptor, while a deferred or transport-reset fresh open uses SCM_RIGHTS.
+";
+    let sec_code = extract_markdown_section(code_span_comment_syntax, "## Running").unwrap();
+    let para_code = extract_markdown_paragraph(&sec_code, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_code, true)
+        .expect("backtick code span containing comment syntax must remain visible");
 }
 
 #[test]

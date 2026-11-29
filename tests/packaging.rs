@@ -774,8 +774,7 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         ("packaging/README.md", &packaging),
         ("README.md", &readme),
     ] {
-        let visible = strip_markdown_html_comments(text);
-        let norm = normalize_ws(&visible);
+        let norm = normalize_ws(text);
         for needle in [
             "qeminga-parser",
             "601",
@@ -813,7 +812,7 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         // occurrences elsewhere in the file) for both architectures, the
         // canonical evidence reference, and the native-suite vs. disposable-
         // guest verification layers.
-        let verify_para = visible
+        let verify_para = text
             .split("\n\n")
             .map(normalize_ws)
             .find(|p| p.contains("#79") && p.contains("2c48ac3"))
@@ -1085,25 +1084,71 @@ fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
     None
 }
 
+fn has_closing_backticks_in_block(
+    lines: &[&str],
+    line_idx: usize,
+    byte_offset: usize,
+    ticks: usize,
+) -> bool {
+    if find_closing_backticks(&lines[line_idx][byte_offset..], ticks).is_some() {
+        return true;
+    }
+    for next_line in &lines[line_idx + 1..] {
+        let trimmed = next_line.trim_start();
+        let mut probe_fence = None;
+        if trimmed.is_empty()
+            || update_fence_state(&mut probe_fence, next_line)
+            || markdown_heading_level(next_line).is_some()
+            || is_thematic_break(trimmed)
+            || is_setext_underline(trimmed)
+            || is_blockquote_line(trimmed)
+            || trimmed.starts_with('|')
+            || is_list_item_interrupt(trimmed)
+        {
+            return false;
+        }
+        if find_closing_backticks(next_line, ticks).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Strip Markdown HTML comments (`<!-- ... -->`) outside fenced code blocks and
-/// inline backtick code spans so checks only inspect visible rendered text.
-/// Standalone line-start comments (CommonMark Type 2 HTML blocks) emit a blank
-/// line to preserve block separation between adjacent paragraphs.
+/// inline backtick code spans (including multiline code spans within a block)
+/// so checks only inspect visible rendered text. Standalone line-start comments
+/// (CommonMark Type 2 HTML blocks) emit a blank line to preserve block
+/// separation between adjacent paragraphs.
 fn strip_markdown_html_comments(doc: &str) -> String {
+    let lines: Vec<&str> = doc.lines().collect();
     let mut out_lines: Vec<String> = Vec::new();
     let mut open_fence = None;
     let mut in_comment: Option<bool> = None;
+    let mut in_code_span: Option<usize> = None;
 
-    for line in doc.lines() {
-        if in_comment.is_none() && update_fence_state(&mut open_fence, line) {
-            out_lines.push(line.to_owned());
+    for (line_idx, line) in lines.iter().enumerate() {
+        if in_comment.is_none()
+            && in_code_span.is_none()
+            && update_fence_state(&mut open_fence, line)
+        {
+            out_lines.push((*line).to_owned());
             continue;
         }
         let mut buf = String::new();
         let mut i = 0;
         let mut saw_standalone_comment = false;
         while i < line.len() {
-            if let Some(started_at_line_start) = in_comment {
+            if let Some(ticks) = in_code_span {
+                if let Some(rel_close) = find_closing_backticks(&line[i..], ticks) {
+                    let end = i + rel_close + ticks;
+                    buf.push_str(&line[i..end]);
+                    i = end;
+                    in_code_span = None;
+                } else {
+                    buf.push_str(&line[i..]);
+                    i = line.len();
+                }
+            } else if let Some(started_at_line_start) = in_comment {
                 if let Some(rel_end) = line[i..].find("-->") {
                     i += rel_end + 3;
                     in_comment = None;
@@ -1121,13 +1166,10 @@ fn strip_markdown_html_comments(doc: &str) -> String {
                     .iter()
                     .take_while(|&&b| b == b'`')
                     .count();
-                if let Some(rel_close) = find_closing_backticks(&line[i + ticks..], ticks) {
-                    let end = i + ticks + rel_close + ticks;
-                    buf.push_str(&line[i..end]);
-                    i = end;
-                } else {
-                    buf.push_str(&line[i..i + ticks]);
-                    i += ticks;
+                buf.push_str(&line[i..i + ticks]);
+                i += ticks;
+                if has_closing_backticks_in_block(&lines, line_idx, i, ticks) {
+                    in_code_span = Some(ticks);
                 }
             } else if line[i..].starts_with("<!--") {
                 let started_at_line_start = buf.trim().is_empty();
@@ -1617,6 +1659,31 @@ descriptor, while a deferred or transport-reset fresh open uses SCM_RIGHTS.
     let para_code = extract_markdown_paragraph(&sec_code, "The daemon starts as root").unwrap();
     check_handoff_passage("fixture.md", "## Running", &para_code, true)
         .expect("backtick code span containing comment syntax must remain visible");
+
+    // A multiline inline code span wrapping after `<!--` must not be mistaken
+    // for an unclosed HTML comment that hides subsequent text.
+    let wrapped_code_span = "\
+## Running
+
+Note mentioning `<!--
+marker` before the handoff paragraph.
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; clean
+disconnect resumes on the same descriptor, while a deferred or transport-reset
+fresh open uses SCM_RIGHTS.
+
+Trailing claim: zero filesystem/ioctl/socket syscalls.
+";
+    let visible_wrapped = strip_markdown_html_comments(wrapped_code_span);
+    assert!(
+        visible_wrapped.contains("zero filesystem/ioctl/socket syscalls"),
+        "wrapped multiline code span containing `<!--` must not hide trailing text: {visible_wrapped}"
+    );
+    let sec_wrapped_code = extract_markdown_section(wrapped_code_span, "## Running").unwrap();
+    let para_wrapped_code =
+        extract_markdown_paragraph(&sec_wrapped_code, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_wrapped_code, true)
+        .expect("handoff paragraph after a wrapped multiline code span must remain visible");
 }
 
 #[test]

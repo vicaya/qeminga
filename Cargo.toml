@@ -70,6 +70,9 @@ tokio = { version = "1.53", features = ["test-util"] }
 # Tests drive the channel through a pseudo-terminal (C-15) and lower
 # `RLIMIT_NOFILE` in a child process; production needs neither API.
 nix = { version = "0.31", features = ["resource", "term"] }
+# CommonMark/GFM AST parser for doc-conformance tests in `tests/packaging.rs`
+# (pure safe Rust, dev-only; zero release-binary footprint).
+markdown = "1.0"
 
 [profile.release]
 # Design §5.7: never unwind from an indeterminate state; let the service

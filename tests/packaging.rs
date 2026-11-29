@@ -481,7 +481,6 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     let s59 = &design[s59_start..s59_end];
 
     let readme = read("README.md");
-    let normalize_ws = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
 
     // 1. Compare unit filesystem-confinement settings against docs/design.md
     //    §5.9, packaging/README.md (specifically the compromised-parser
@@ -781,6 +780,7 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "601",
             "fd 4",
             "fd 5",
+            "same descriptor",
             "fresh open",
             "SCM_RIGHTS",
             "#79",
@@ -807,6 +807,9 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
                 !norm.to_ascii_lowercase().contains(stale),
                 "{name} must not retain stale or overstated wording {stale:?}"
             );
+        }
+        if let Err(err) = check_handoff_paragraphs(name, text) {
+            panic!("{err}");
         }
         // Guard the #79 verification paragraph itself (not just incidental
         // occurrences elsewhere in the file) for both architectures, the
@@ -843,6 +846,97 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "{name} must document \"channel_port_name\" for the production parser/executor split"
         );
     }
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn check_handoff_paragraphs(name: &str, text: &str) -> Result<(), String> {
+    let handoff_paras: Vec<String> = text
+        .split("\n\n")
+        .map(normalize_ws)
+        .filter(|p| p.contains("fresh open"))
+        .collect();
+    if handoff_paras.is_empty() {
+        return Err(format!(
+            "{name} must have a channel-handoff paragraph describing \"fresh open\""
+        ));
+    }
+    for para in &handoff_paras {
+        for needle in ["fd 4", "same descriptor", "SCM_RIGHTS"] {
+            if !para.contains(needle) {
+                return Err(format!(
+                    "{name} channel-handoff paragraph must pair \"fresh open\" with {needle:?}: {para}"
+                ));
+            }
+        }
+    }
+    if !handoff_paras
+        .iter()
+        .any(|p| p.contains("fd 5") && p.contains("readiness pipe"))
+    {
+        return Err(format!(
+            "{name} must have a channel-handoff paragraph documenting both \"fd 5\" and \"readiness pipe\""
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn handoff_doc_guard_rejects_missing_clean_reconnect_or_fresh_open() {
+    let readme = read("README.md");
+    assert!(
+        check_handoff_paragraphs("README.md", &readme).is_ok(),
+        "current README.md must satisfy the channel-handoff paragraph guard"
+    );
+
+    // Stripping the clean-reconnect ("same descriptor") explanation while
+    // retaining "fresh open" (both directly and with an unrelated decoy
+    // paragraph mentioning "same descriptor") must be caught.
+    let missing_same_desc = readme.replace(
+        "When a host controller disconnects while the\nvirtio port stays open and drains cleanly, the parser resumes the next session\non the same descriptor; ",
+        "",
+    );
+    assert_ne!(
+        missing_same_desc, readme,
+        "test fixture mutation must match README.md clean-reconnect clause"
+    );
+    assert!(
+        check_handoff_paragraphs("README.md", &missing_same_desc).is_err(),
+        "guard must reject a handoff paragraph that drops clean same-descriptor reconnect"
+    );
+    let with_decoy =
+        format!("{missing_same_desc}\n\nUnrelated paragraph mentioning same descriptor.");
+    assert!(
+        check_handoff_paragraphs("README.md", &with_decoy).is_err(),
+        "guard must not be satisfied by an unrelated paragraph mentioning same descriptor"
+    );
+
+    // Stripping "fresh open" while leaving "same descriptor" must be caught.
+    let missing_fresh_open = readme.replace("fresh open", "reopen");
+    assert!(
+        check_handoff_paragraphs("README.md", &missing_fresh_open).is_err(),
+        "guard must reject a handoff paragraph that drops the fresh-open distinction"
+    );
+
+    // Stripping the transient readiness pipe (fd 5) from the handoff paragraph
+    // must be caught even when the rest of the handoff paragraph stays intact.
+    let missing_fd5 = readme.replace("fd 5", "a pipe");
+    assert!(
+        check_handoff_paragraphs("README.md", &missing_fd5).is_err(),
+        "guard must reject a doc that drops fd 5 from its startup handoff paragraph"
+    );
+
+    // An unrelated paragraph mentioning "same descriptor" in an otherwise valid
+    // doc must not cause a false positive.
+    let valid_with_unrelated = format!(
+        "{readme}\n\nUnrelated section noting the executor reuses the same descriptor for its marker directory."
+    );
+    assert!(
+        check_handoff_paragraphs("README.md", &valid_with_unrelated).is_ok(),
+        "unrelated paragraph mentioning same descriptor must not false-positive"
+    );
 }
 
 #[test]

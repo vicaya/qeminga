@@ -948,41 +948,190 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_fence_line(line: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownBlockKind {
+    Paragraph,
+    ListItem,
+    TableRow,
+}
+
+fn update_fence_state(open_fence: &mut Option<(u8, usize)>, line: &str) -> bool {
     let trimmed = line.trim_start();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return open_fence.is_some();
+    };
+    if let Some((open_ch, open_len)) = *open_fence {
+        if first == open_ch {
+            let run_len = trimmed.bytes().take_while(|&b| b == open_ch).count();
+            if run_len >= open_len && trimmed[run_len..].trim().is_empty() {
+                *open_fence = None;
+            }
+        }
+        return true;
+    }
+    if first == b'`' || first == b'~' {
+        let run_len = trimmed.bytes().take_while(|&b| b == first).count();
+        if run_len >= 3 && (first == b'~' || !trimmed[run_len..].contains('`')) {
+            *open_fence = Some((first, run_len));
+            return true;
+        }
+    }
+    false
 }
 
 fn markdown_heading_level(line: &str) -> Option<usize> {
     let trimmed = line.trim_start();
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+    if (1..=6).contains(&hashes)
+        && matches!(
+            trimmed.as_bytes().get(hashes),
+            None | Some(b' ') | Some(b'\t')
+        )
+    {
         Some(hashes)
     } else {
         None
     }
 }
 
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(&marker) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(marker, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b == marker {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_setext_underline(trimmed: &str) -> bool {
+    let s = trimmed.trim_end();
+    !s.is_empty() && (s.bytes().all(|b| b == b'=') || s.bytes().all(|b| b == b'-'))
+}
+
+fn is_blockquote_line(trimmed: &str) -> bool {
+    trimmed.starts_with('>')
+}
+
+fn is_unordered_list_item(trimmed: &str, require_content: bool) -> bool {
+    if let Some(rest) = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))
+        .or_else(|| trimmed.strip_prefix('+'))
+    {
+        if require_content {
+            return (rest.starts_with(' ') || rest.starts_with('\t')) && !rest.trim().is_empty();
+        }
+        return rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t');
+    }
+    false
+}
+
 fn is_list_item_start(trimmed: &str) -> bool {
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+    if is_unordered_list_item(trimmed, false) {
         return true;
     }
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && trimmed[digits..].starts_with(". ")
+    if (1..=9).contains(&digits) {
+        let rest = &trimmed[digits..];
+        if let Some(after_delim) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            return after_delim.is_empty()
+                || after_delim.starts_with(' ')
+                || after_delim.starts_with('\t');
+        }
+    }
+    false
+}
+
+/// Per CommonMark / GFM §5.2, only a non-empty unordered list item or an
+/// ordered list item starting with `1.` / `1)` can interrupt an open paragraph
+/// (so a wrapped numeral such as `600) ...` stays part of the paragraph).
+fn is_list_item_interrupt(trimmed: &str) -> bool {
+    if is_unordered_list_item(trimmed, true) {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("1.")
+        .or_else(|| trimmed.strip_prefix("1)"))
+    {
+        return (rest.starts_with(' ') || rest.starts_with('\t')) && !rest.trim().is_empty();
+    }
+    false
+}
+
+fn split_markdown_blocks(doc: &str) -> Vec<(MarkdownBlockKind, String)> {
+    let mut blocks = Vec::new();
+    let mut current: Option<(MarkdownBlockKind, Vec<&str>)> = None;
+    let mut open_fence = None;
+
+    let flush = |current: &mut Option<(MarkdownBlockKind, Vec<&str>)>,
+                 blocks: &mut Vec<(MarkdownBlockKind, String)>| {
+        if let Some((kind, lines)) = current.take() {
+            let text = normalize_ws(&lines.join(" "));
+            if !text.is_empty() {
+                blocks.push((kind, text));
+            }
+        }
+    };
+
+    for line in doc.lines() {
+        if update_fence_state(&mut open_fence, line) {
+            flush(&mut current, &mut blocks);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || markdown_heading_level(line).is_some()
+            || is_thematic_break(trimmed)
+            || is_setext_underline(trimmed)
+            || is_blockquote_line(trimmed)
+        {
+            flush(&mut current, &mut blocks);
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            flush(&mut current, &mut blocks);
+            blocks.push((MarkdownBlockKind::TableRow, normalize_ws(line)));
+            continue;
+        }
+        let starts_list = if current.is_some() {
+            is_list_item_interrupt(trimmed)
+        } else {
+            is_list_item_start(trimmed)
+        };
+        if starts_list {
+            flush(&mut current, &mut blocks);
+            current = Some((MarkdownBlockKind::ListItem, vec![line]));
+            continue;
+        }
+        match &mut current {
+            Some((_, lines)) => lines.push(line),
+            None => current = Some((MarkdownBlockKind::Paragraph, vec![line])),
+        }
+    }
+    flush(&mut current, &mut blocks);
+    blocks
 }
 
 fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> {
     let target_level = markdown_heading_level(heading)
         .ok_or_else(|| format!("invalid Markdown heading {heading:?}"))?;
     let lines: Vec<&str> = doc.lines().collect();
-    let mut in_fence = false;
+    let mut open_fence = None;
     let mut matches = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        if is_fence_line(line) {
-            in_fence = !in_fence;
+        if update_fence_state(&mut open_fence, line) {
             continue;
         }
-        if !in_fence && line.trim() == heading.trim() {
+        if line.trim() == heading.trim() {
             matches.push(idx);
         }
     }
@@ -993,14 +1142,13 @@ fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> 
         ));
     };
     let mut out = Vec::new();
-    let mut body_fence = false;
+    let mut body_fence = None;
     for line in &lines[start + 1..] {
-        if is_fence_line(line) {
-            body_fence = !body_fence;
+        if update_fence_state(&mut body_fence, line) {
             out.push(*line);
             continue;
         }
-        if !body_fence && markdown_heading_level(line).is_some_and(|lvl| lvl <= target_level) {
+        if markdown_heading_level(line).is_some_and(|lvl| lvl <= target_level) {
             break;
         }
         out.push(*line);
@@ -1008,68 +1156,37 @@ fn extract_markdown_section(doc: &str, heading: &str) -> Result<String, String> 
     Ok(out.join("\n"))
 }
 
-fn extract_markdown_block(doc: &str, kind: &str, prefix: &str) -> Result<String, String> {
-    let lines: Vec<&str> = doc.lines().collect();
-    let mut in_fence = false;
-    let mut matches = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if is_fence_line(line) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence && line.trim_start().starts_with(prefix) {
-            matches.push(idx);
-        }
-    }
-    let [start] = matches.as_slice() else {
+fn extract_markdown_block(
+    doc: &str,
+    want_kind: MarkdownBlockKind,
+    kind_name: &str,
+    prefix: &str,
+) -> Result<String, String> {
+    let norm_prefix = normalize_ws(prefix);
+    let matches: Vec<String> = split_markdown_blocks(doc)
+        .into_iter()
+        .filter(|(kind, text)| *kind == want_kind && text.starts_with(&norm_prefix))
+        .map(|(_, text)| text)
+        .collect();
+    if matches.len() != 1 {
         return Err(format!(
-            "expected exactly 1 {kind} starting with {prefix:?}, found {}",
+            "expected exactly 1 {kind_name} starting with {norm_prefix:?}, found {}",
             matches.len()
         ));
-    };
-    let mut out = vec![lines[*start]];
-    for line in &lines[start + 1..] {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty()
-            || is_fence_line(line)
-            || markdown_heading_level(line).is_some()
-            || trimmed.starts_with('|')
-            || is_list_item_start(trimmed)
-        {
-            break;
-        }
-        out.push(*line);
     }
-    Ok(normalize_ws(&out.join(" ")))
+    Ok(matches.into_iter().next().unwrap())
 }
 
 fn extract_markdown_paragraph(doc: &str, prefix: &str) -> Result<String, String> {
-    extract_markdown_block(doc, "paragraph", prefix)
+    extract_markdown_block(doc, MarkdownBlockKind::Paragraph, "paragraph", prefix)
 }
 
 fn extract_markdown_list_item(doc: &str, label: &str) -> Result<String, String> {
-    extract_markdown_block(doc, "list item", label)
+    extract_markdown_block(doc, MarkdownBlockKind::ListItem, "list item", label)
 }
 
 fn extract_markdown_table_row(doc: &str, row_prefix: &str) -> Result<String, String> {
-    let mut in_fence = false;
-    let mut matches = Vec::new();
-    for line in doc.lines() {
-        if is_fence_line(line) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence && line.trim_start().starts_with(row_prefix) {
-            matches.push(line);
-        }
-    }
-    let [row] = matches.as_slice() else {
-        return Err(format!(
-            "expected exactly 1 table row starting with {row_prefix:?}, found {}",
-            matches.len()
-        ));
-    };
-    Ok(normalize_ws(row))
+    extract_markdown_block(doc, MarkdownBlockKind::TableRow, "table row", row_prefix)
 }
 
 fn check_handoff_passage(
@@ -1238,6 +1355,29 @@ A fresh open of an ordinary file checks permissions.
     check_handoff_passage("fixture.md", "## Running", &para2, true)
         .expect("rewrapping words across lines must not break the guard");
 
+    // Soft wrap inside the selector prefix itself must still match the
+    // normalized paragraph (and list item).
+    let wrapped_in_prefix =
+        section_doc.replace("The daemon starts as root", "The daemon starts\nas root");
+    let sec_prefix_wrap = extract_markdown_section(&wrapped_in_prefix, "## Running").unwrap();
+    let para_prefix_wrap =
+        extract_markdown_paragraph(&sec_prefix_wrap, "The daemon starts as root")
+            .expect("soft wrap inside paragraph selector prefix must still match");
+    check_handoff_passage("fixture.md", "## Running", &para_prefix_wrap, true)
+        .expect("paragraph with soft-wrapped selector prefix must pass");
+
+    let wrapped_list_label = valid_list_doc.replace(
+        "- *Separated host channel and guest-file reads:*",
+        "- *Separated host channel\n    and guest-file reads:*",
+    );
+    let sep_wrapped_label = extract_markdown_list_item(
+        &wrapped_list_label,
+        "- *Separated host channel and guest-file reads:*",
+    )
+    .expect("soft wrap inside list-item label must still match");
+    check_handoff_passage("fixture.md", "separated", &sep_wrapped_label, true)
+        .expect("list item with soft-wrapped label must pass");
+
     let section_leaked = "\
 ## Running
 
@@ -1252,6 +1392,52 @@ Follow-up paragraph mentioning same descriptor.
         check_handoff_passage("fixture.md", "## Running", &para3, true).is_err(),
         "putting \"same descriptor\" in a following paragraph must not satisfy the handoff paragraph"
     );
+
+    // Adjacent blockquote without a blank line is a separate GFM block and
+    // must not supply a missing requirement.
+    let adjacent_blockquote = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+> Clean reconnect resumes on the same descriptor.
+";
+    let sec_bq = extract_markdown_section(adjacent_blockquote, "## Running").unwrap();
+    let para_bq = extract_markdown_paragraph(&sec_bq, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_bq, true).is_err(),
+        "putting \"same descriptor\" in an adjacent blockquote must not satisfy the handoff paragraph"
+    );
+
+    // Adjacent `1)` ordered list item without a blank line is a separate GFM
+    // block and must not supply a missing requirement.
+    let adjacent_paren_list = "\
+## Running
+
+The daemon starts as root and passes fd 4 plus the readiness pipe fd 5; a
+deferred or transport-reset fresh open uses SCM_RIGHTS.
+1) Clean reconnect resumes on the same descriptor.
+";
+    let sec_ol = extract_markdown_section(adjacent_paren_list, "## Running").unwrap();
+    let para_ol = extract_markdown_paragraph(&sec_ol, "The daemon starts as root").unwrap();
+    assert!(
+        check_handoff_passage("fixture.md", "## Running", &para_ol, true).is_err(),
+        "putting \"same descriptor\" in an adjacent 1) ordered list item must not satisfy the handoff paragraph"
+    );
+
+    // Per CommonMark §5.2, a wrapped non-1 numeral (e.g. `600)`) does NOT
+    // interrupt an open paragraph.
+    let wrapped_numeral = "\
+## Running
+
+The daemon starts as root and splits into a privileged executor (UID/GID
+600) and parser; fd 4 and readiness pipe fd 5 are inherited, clean reconnect
+resumes on the same descriptor, and a fresh open uses SCM_RIGHTS.
+";
+    let sec_num = extract_markdown_section(wrapped_numeral, "## Running").unwrap();
+    let para_num = extract_markdown_paragraph(&sec_num, "The daemon starts as root").unwrap();
+    check_handoff_passage("fixture.md", "## Running", &para_num, true)
+        .expect("wrapped non-1 numeral (600)) must remain part of the paragraph");
 }
 
 #[test]

@@ -762,10 +762,14 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     // 7. #78, #79, #88: docs/design.md, packaging/README.md, and README.md must
     //    describe the merged two-process split (`qeminga` 600 executor and
     //    `qeminga-parser` 601 parser), distinguish healthy-startup fd 4
-    //    inheritance from deferred-open/reconnect `SCM_RIGHTS` over fd 3, avoid
-    //    overstating the parser seccomp filter as "zero socket syscalls", and
-    //    preserve completed #79 verification evidence for both `x86_64` and
-    //    `aarch64` with the native-suite vs. disposable-guest layer distinction.
+    //    inheritance (plus transient readiness pipe fd 5) and clean-drain
+    //    same-descriptor reconnect from deferred-open / transport-reset fresh
+    //    open via `SCM_RIGHTS` over fd 3, describe `parser_profile` accurately
+    //    (linking to `parser_rules` in docs/design.md rather than claiming an
+    //    abbreviated list is exhaustive or claiming "zero socket syscalls"),
+    //    and preserve completed #79 verification evidence for both `x86_64`
+    //    and `aarch64` with the native-suite vs. disposable-guest layer
+    //    distinction.
     for (name, text) in [
         ("docs/design.md", &design),
         ("packaging/README.md", &packaging),
@@ -776,6 +780,8 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "qeminga-parser",
             "601",
             "fd 4",
+            "fd 5",
+            "fresh open",
             "SCM_RIGHTS",
             "#79",
             "x86_64",
@@ -794,6 +800,8 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "until #79 passes",
             "zero filesystem/ioctl/socket syscalls",
             "zero socket syscalls",
+            "or a connection is lost",
+            "allows only `ppoll`",
         ] {
             assert!(
                 !norm.to_ascii_lowercase().contains(stale),
@@ -822,6 +830,10 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             "{name} #79 verification paragraph must distinguish disposable-guest installed-unit inspection from native suite checks: {verify_para}"
         );
     }
+    assert!(
+        design.contains("parser_rules"),
+        "docs/design.md must reference `parser_rules` for the full per-architecture parser seccomp allowlist"
+    );
     for (name, text) in [
         ("docs/design.md", &design),
         ("packaging/README.md", &packaging),

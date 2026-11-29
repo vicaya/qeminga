@@ -42,15 +42,19 @@ available, and splits into an unprivileged host-facing parser
 `0`/`1`/`2`) and a privileged policy and kernel executor (`qeminga`, UID/GID
 600) connected over `IPC_FD = 3` (`AF_UNIX` `SOCK_SEQPACKET`). When the
 configured port is already present at startup, the parser inherits the
-verified channel descriptor across `execve` as **fd 4** and the executor
-closes its own copy immediately after `fork`; if the port is initially absent
-or a connection is lost, the executor opens and verifies the replacement
-descriptor and passes it via `SCM_RIGHTS` over fd 3 (closing its own copy
-immediately). The executor derives its privileges from `config.toml`, both
-processes install per-architecture seccomp-BPF filters (with the `seccomp`
-feature), and the parser serves newline-delimited QGA JSON. The two packaged
-profiles differ in host command surface and retained executor authority (see
-[`docs/design.md`](docs/design.md) §5.9):
+verified channel descriptor across `execve` as **fd 4** (alongside a transient
+readiness pipe on **fd 5**, which the parser writes once after installing
+seccomp and closes before serving requests) and the executor closes its own
+copy immediately after `fork`. When a host controller disconnects while the
+virtio port stays open and drains cleanly, the parser resumes the next session
+on the same descriptor; on a deferred initial open or when the transport
+requires a fresh open (`RequestChannelReopen`), the executor opens and
+verifies the new descriptor and passes it via `SCM_RIGHTS` over fd 3 (closing
+its own copy immediately). The executor derives its privileges from
+`config.toml`, both processes install per-architecture seccomp-BPF filters
+(with the `seccomp` feature), and the parser serves newline-delimited QGA
+JSON. The two packaged profiles differ in host command surface and retained
+executor authority (see [`docs/design.md`](docs/design.md) §5.9):
 
 | Profile | Config file | Host commands accepted | Privileges retained after drop |
 |---|---|---|---|
@@ -73,7 +77,7 @@ seccomp filter that denies filesystem-path opens, socket creation, and
 ioctls while limiting `sendmsg`/`recvmsg` to `IPC_FD` (`3`), whereas the
 `qeminga` executor (UID/GID 600) never parses host JSON, closes its channel
 copy immediately after `fork` (startup fd 4) or `SCM_RIGHTS` handoff
-(deferred open/reconnect), independently authorizes guest operations, and
+(deferred open or fresh reopen), independently authorizes guest operations, and
 owns the guest-local `stderr`/journald audit record (see `docs/design.md`
 §5.9, `docs/isolation-design.md` §3.4, and `docs/tasks.md` OQ-10 for exact
 scope and residual limits — including parser-authored wire replies and

@@ -181,11 +181,11 @@ fn packaging_docs_cover_write_confinement_custom_marker_suspend_and_baseline() {
     // trusted-parent requirement, optional suspend_ram
     // ReadWritePaths=/sys/power/state drop-in, and the supported systemd
     // baseline.
-    let readme_raw = read("packaging/README.md");
-    let readme = md::Doc::parse(&readme_raw).visible_text();
+    let readme_doc = md::Doc::parse(&read("packaging/README.md"));
+    let readme = readme_doc.visible_text();
     let suspend_tmpfiles = read("packaging/tmpfiles.d/qeminga-suspend.conf");
-    let design_raw = read("docs/design.md");
-    let design = md::Doc::parse(&design_raw).visible_text();
+    let design_doc = md::Doc::parse(&read("docs/design.md"));
+    let design = design_doc.visible_text();
     for needle in [
         "ProtectSystem=strict",
         "ProtectHome=read-only",
@@ -209,7 +209,6 @@ fn packaging_docs_cover_write_confinement_custom_marker_suspend_and_baseline() {
         );
     }
     let lower_readme = readme.to_ascii_lowercase();
-    let lower_readme_raw = md::normalize_ws(&readme_raw).to_ascii_lowercase();
     assert!(
         lower_readme.contains("during privileged startup")
             && lower_readme.contains("after privilege drop")
@@ -218,23 +217,29 @@ fn packaging_docs_cover_write_confinement_custom_marker_suspend_and_baseline() {
     );
     assert!(
         lower_readme.contains("system-manager mount namespace")
-            && lower_readme.contains("after the service starts")
-            && !lower_readme.contains("mounted on the host")
-            && !lower_readme_raw.contains("mounted on the host"),
-        "packaging/README.md must document guest system-manager mount propagation of post-start mounts without calling the guest 'the host'"
+            && lower_readme.contains("after the service starts"),
+        "packaging/README.md must document guest system-manager mount propagation of post-start mounts"
     );
-    assert!(
-        !readme.contains("ReadOnlyPaths=/run -/dev/shm")
-            && !readme_raw.contains("ReadOnlyPaths=/run -/dev/shm"),
-        "packaging/README.md must not retain stale ReadOnlyPaths=/run -/dev/shm directives"
+    readme_doc.assert_absent_ci(
+        "packaging/README.md",
+        &["mounted on the host"],
+        "must not call the guest 'the host'",
+    );
+    readme_doc.assert_absent(
+        "packaging/README.md",
+        &["ReadOnlyPaths=/run -/dev/shm"],
+        "must not retain stale ReadOnlyPaths=/run -/dev/shm directives",
     );
     assert!(
         lower_readme.contains("ancestor")
             && lower_readme.contains("entire lifetime")
-            && readme.contains("Marker::open")
-            && !lower_readme.contains("fchown")
-            && !lower_readme_raw.contains("fchown"),
-        "packaging/README.md must require lifetime trusted ancestry across ExecStartPre, ReadWritePaths, and Marker::open without a mutable-ancestry workaround"
+            && readme.contains("Marker::open"),
+        "packaging/README.md must require lifetime trusted ancestry across ExecStartPre, ReadWritePaths, and Marker::open"
+    );
+    readme_doc.assert_absent_ci(
+        "packaging/README.md",
+        &["fchown"],
+        "must not suggest a mutable-ancestry workaround",
     );
     assert!(
         suspend_tmpfiles.contains("ReadWritePaths=/sys/power/state")
@@ -255,14 +260,16 @@ fn packaging_docs_cover_write_confinement_custom_marker_suspend_and_baseline() {
         assert!(design.contains(needle), "docs/design.md missing {needle:?}");
     }
     let lower_design = design.to_ascii_lowercase();
-    let lower_design_raw = md::normalize_ws(&design_raw).to_ascii_lowercase();
     assert!(
         lower_design.contains("ancestor")
             && lower_design.contains("entire lifetime")
-            && design.contains("Marker::open")
-            && !lower_design.contains("before ownership/mode changes")
-            && !lower_design_raw.contains("before ownership/mode changes"),
-        "docs/design.md §8.4 must require lifetime trusted ancestry for custom state_path without a mutable-ancestry workaround"
+            && design.contains("Marker::open"),
+        "docs/design.md §8.4 must require lifetime trusted ancestry for custom state_path"
+    );
+    design_doc.assert_absent_ci(
+        "docs/design.md",
+        &["before ownership/mode changes"],
+        "must not suggest a mutable-ancestry workaround",
     );
 }
 
@@ -443,12 +450,9 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     // src/config.rs, src/kernel/caps.rs, src/seccomp.rs, src/lib.rs).
     use std::collections::BTreeSet;
 
-    let design_raw = read("docs/design.md");
-    let packaging_raw = read("packaging/README.md");
-    let readme_raw = read("README.md");
-    let design_doc = md::Doc::parse(&design_raw);
-    let packaging_doc = md::Doc::parse(&packaging_raw);
-    let readme_doc = md::Doc::parse(&readme_raw);
+    let design_doc = md::Doc::parse(&read("docs/design.md"));
+    let packaging_doc = md::Doc::parse(&read("packaging/README.md"));
+    let readme_doc = md::Doc::parse(&read("README.md"));
     let unit = parse_unit(&read("packaging/systemd/qeminga.service"));
 
     let dp_cfg = Config::parse(&read("packaging/config-data-protection.toml")).unwrap();
@@ -540,27 +544,32 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
             );
         }
     }
-    for (name, text) in [
-        ("docs/design.md §5.9", s59_text.as_str()),
-        (
-            "packaging/README.md (*Ordinary file writes:*)",
-            ordinary_writes.text(),
-        ),
-        ("README.md", readme_text.as_str()),
-    ] {
-        assert!(
-            !text.contains("ProtectSystem=no")
-                && !text.contains("ProtectHome=no")
-                && !text.contains("does not yet enforce a read-only filesystem namespace")
-                && !text.contains("does not yet confine writes")
-                && !text.contains("world-writable directories such as /tmp"),
-            "{name} must not retain stale unconfined-unit wording"
-        );
-    }
-    assert!(
-        !packaging_text.contains("ProtectSystem=no")
-            && !packaging_text.contains("does not yet confine writes"),
-        "packaging/README.md must not retain stale ProtectSystem=no or unconfined-unit wording"
+    let stale_unconfined = [
+        "ProtectSystem=no",
+        "ProtectHome=no",
+        "does not yet enforce a read-only filesystem namespace",
+        "does not yet confine writes",
+        "world-writable directories such as /tmp",
+    ];
+    s59.assert_absent(
+        "docs/design.md §5.9",
+        &stale_unconfined,
+        "stale unconfined-unit wording",
+    );
+    ordinary_writes.assert_absent(
+        "packaging/README.md (*Ordinary file writes:*)",
+        &stale_unconfined,
+        "stale unconfined-unit wording",
+    );
+    readme_doc.assert_absent(
+        "README.md",
+        &stale_unconfined,
+        "stale unconfined-unit wording",
+    );
+    packaging_doc.assert_absent(
+        "packaging/README.md",
+        &["ProtectSystem=no", "does not yet confine writes"],
+        "stale ProtectSystem=no or unconfined-unit wording",
     );
 
     // 2. Inspect the §5.9 GFM profile comparison table column-by-column and
@@ -605,15 +614,16 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         );
     }
     for cap in &dropped_in_dp {
+        let absent_claim = format!("{cap} absent");
         assert!(
-            cvm_caps_cell.has_code(cap) && cvm_caps_cell.text().contains(&format!("{cap} absent")),
+            cvm_caps_cell.has_code(cap) && cvm_caps_cell.text().contains(&absent_claim),
             "CVM capability cell must state `{cap}` is absent: {}",
             cvm_caps_cell.text()
         );
-        assert!(
-            !gen_caps_cell.text().contains(&format!("{cap} absent")),
-            "general-VM capability cell must not claim `{cap}` is absent: {}",
-            gen_caps_cell.text()
+        gen_caps_cell.assert_absent(
+            "general-VM capability cell",
+            &[absent_claim.as_str()],
+            "must not claim dropped CVM capability is absent in general-VM profile",
         );
     }
     for cap in &gen_caps {
@@ -659,24 +669,30 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
 
     // 4. Residual authority: no overbroad write/socket claim, explicit enforcing
     //    seccomp prerequisite, and accurate narrowed socket/IPC rules.
-    assert!(
-        !s59_text
-            .contains("no configuration enables execution, arbitrary file writes, network egress")
-            && !s59_text.contains("No allowed protocol command writes guest files"),
-        "§5.9 must not claim seccomp/unit prevents arbitrary file writes or that protocol operations never write the marker/power state"
+    s59.assert_absent(
+        "docs/design.md §5.9",
+        &[
+            "no configuration enables execution, arbitrary file writes, network egress",
+            "No allowed protocol command writes guest files",
+        ],
+        "must not overstate seccomp/unit file-write prevention",
     );
-    for (name, text) in [
-        ("docs/design.md §5.9", s59_text.as_str()),
-        ("packaging/README.md", packaging_text.as_str()),
-        ("README.md", readme_text.as_str()),
+    let stale_socket_wording = [
+        "protocol unrestricted",
+        "AF_NETLINK family check only",
+        "no argument or peer restriction",
+        "leaves the netlink protocol",
+        "unrestricted socketpair",
+    ];
+    for (name, slice) in [
+        ("docs/design.md §5.9", s59),
+        ("packaging/README.md", packaging_doc.as_slice()),
+        ("README.md", readme_doc.as_slice()),
     ] {
-        assert!(
-            !text.contains("protocol unrestricted")
-                && !text.contains("AF_NETLINK family check only")
-                && !text.contains("no argument or peer restriction")
-                && !text.contains("leaves the netlink protocol")
-                && !text.contains("unrestricted socketpair"),
-            "{name} must not retain stale unrestricted-netlink or unrestricted-IPC wording"
+        slice.assert_absent(
+            name,
+            &stale_socket_wording,
+            "stale unrestricted-netlink or unrestricted-IPC wording",
         );
     }
     let lifecycle = packaging_doc
@@ -702,14 +718,14 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     );
 
     // 5. Reconcile AC3 and AC25 with the five Linux capability sets and shutdown switch.
-    let ac3 = design_doc
+    let ac3_row = design_doc
         .table_row_by_key("AC3")
-        .expect("missing AC3 row in docs/design.md")
-        .text();
-    let ac25 = design_doc
+        .expect("missing AC3 row in docs/design.md");
+    let ac25_row = design_doc
         .table_row_by_key("AC25")
-        .expect("missing AC25 row in docs/design.md")
-        .text();
+        .expect("missing AC25 row in docs/design.md");
+    let ac3 = ac3_row.text();
+    let ac25 = ac25_row.text();
     for set in ["CapEff", "CapPrm", "CapBnd", "CapInh", "CapAmb"] {
         assert!(ac3.contains(set), "AC3 must name {set}: {ac3}");
         assert!(ac25.contains(set), "AC25 must name {set}: {ac25}");
@@ -718,17 +734,22 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
         ac3.contains("[features] shutdown = true") && ac3.contains("shutdown = false"),
         "AC3 must qualify CAP_SYS_BOOT by [features] shutdown: {ac3}"
     );
+    ac25_row.assert_absent(
+        "AC25",
+        &["in every set"],
+        "must name the five sets accurately instead of saying 'in every set'",
+    );
     assert!(
-        !ac25.contains("in every set") && ac25.contains("absent from all five sets"),
-        "AC25 must name the five sets accurately instead of saying 'in every set': {ac25}"
+        ac25.contains("absent from all five sets"),
+        "AC25 must name the five sets accurately: {ac25}"
     );
 
     // 6. Packaging guide, README, and §5.5: build instructions must name debug_assertions,
     //    not attribute a release startup failure to `seccomp-log`, and match #67 socket rules.
-    assert!(
-        !packaging_text
-            .contains("and seccomp-log would fail the enforced hardening check at startup"),
-        "packaging/README.md must not attribute a release startup failure to seccomp-log"
+    packaging_doc.assert_absent(
+        "packaging/README.md",
+        &["and seccomp-log would fail the enforced hardening check at startup"],
+        "must not attribute a release startup failure to seccomp-log",
     );
     assert!(
         design_text.contains("debug_assertions")
@@ -755,15 +776,19 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
     //    and preserve completed #79 verification evidence for both `x86_64`
     //    and `aarch64` with the native-suite vs. disposable-guest layer
     //    distinction.
-    for (name, raw, doc, visible) in [
-        ("docs/design.md", &design_raw, &design_doc, &design_text),
-        (
-            "packaging/README.md",
-            &packaging_raw,
-            &packaging_doc,
-            &packaging_text,
-        ),
-        ("README.md", &readme_raw, &readme_doc, &readme_text),
+    let stale_split_wording = [
+        "the process would still hold",
+        "is tracked in #79",
+        "until #79 passes",
+        "zero filesystem/ioctl/socket syscalls",
+        "zero socket syscalls",
+        "or a connection is lost",
+        "allows only ppoll",
+    ];
+    for (name, doc, visible) in [
+        ("docs/design.md", &design_doc, &design_text),
+        ("packaging/README.md", &packaging_doc, &packaging_text),
+        ("README.md", &readme_doc, &readme_text),
     ] {
         for needle in [
             "qeminga-parser",
@@ -784,42 +809,17 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
                 "{name} must document {needle:?} for the verified production parser/executor split"
             );
         }
-        let visible_lower = visible.to_ascii_lowercase();
-        let raw_lower = md::normalize_ws(raw).to_ascii_lowercase();
-        for stale in [
-            "the process would still hold",
-            "is tracked in #79",
-            "until #79 passes",
-            "zero filesystem/ioctl/socket syscalls",
-            "zero socket syscalls",
-            "or a connection is lost",
-            "allows only ppoll",
-        ] {
-            assert!(
-                !visible_lower.contains(stale),
-                "{name} must not retain stale or overstated wording {stale:?}"
-            );
-        }
-        for stale_raw in [
-            "the process would still hold",
-            "is tracked in **#79**",
-            "until #79 passes",
-            "zero filesystem/ioctl/socket syscalls",
-            "zero socket syscalls",
-            "or a connection is lost",
-            "allows only `ppoll`",
-        ] {
-            assert!(
-                !raw_lower.contains(stale_raw),
-                "{name} must not retain stale or overstated wording {stale_raw:?}"
-            );
-        }
-        // Guard the #79 verification block itself (not just incidental
-        // occurrences elsewhere in the file) for both architectures, the
-        // canonical evidence reference, and the native-suite vs. disposable-
-        // guest verification layers.
-        let prose_blocks = doc.prose_blocks();
-        let verify_para = prose_blocks
+        doc.assert_absent_ci(
+            name,
+            &stale_split_wording,
+            "stale or overstated parser/executor split wording",
+        );
+        // Guard the #79 verification paragraph itself (not just incidental
+        // occurrences elsewhere in the file or another paragraph of the same
+        // list item) for both architectures, the canonical evidence reference,
+        // and the native-suite vs. disposable-guest verification layers.
+        let prose_paragraphs = doc.prose_paragraphs();
+        let verify_para = prose_paragraphs
             .iter()
             .find(|b| b.text().contains("#79") && b.text().contains("2c48ac3"))
             .unwrap_or_else(|| {
@@ -957,18 +957,67 @@ fn documented_cvm_capabilities_files_and_sockets_match_executable_profile() {
 /// `Break`, emphasis/strong/links) while ignoring `Node::Html` (HTML comments
 /// and raw tags), so doc guards match rendered structure without handwritten
 /// fence, list-interruption, pipe-escape, or comment-stripping parsers.
-use md::Query as _;
-
 mod md {
-    use std::ops::Deref;
-
     use markdown::{ParseOptions, mdast::Node};
 
-    pub fn normalize_ws(s: &str) -> String {
+    fn normalize_ws(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    pub struct Doc(Vec<Node>);
+    fn check_absent_text(
+        name: &str,
+        visible: &str,
+        raw: &str,
+        phrases: &[&str],
+        case_insensitive: bool,
+    ) -> Result<(), String> {
+        let raw_norm = normalize_ws(raw);
+        let raw_plain = normalize_ws(&raw.replace(['`', '*'], ""));
+        let (vis_cmp, raw_cmp, plain_cmp) = if case_insensitive {
+            (
+                visible.to_ascii_lowercase(),
+                raw_norm.to_ascii_lowercase(),
+                raw_plain.to_ascii_lowercase(),
+            )
+        } else {
+            (visible.to_owned(), raw_norm, raw_plain)
+        };
+        for &phrase in phrases {
+            let needle = if case_insensitive {
+                phrase.to_ascii_lowercase()
+            } else {
+                phrase.to_owned()
+            };
+            if vis_cmp.contains(&needle) || raw_cmp.contains(&needle) || plain_cmp.contains(&needle)
+            {
+                return Err(format!("{name} must not retain stale wording {phrase:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub struct Doc {
+        src: String,
+        nodes: Vec<Node>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Slice<'a> {
+        src: &'a str,
+        span: (usize, usize),
+        nodes: &'a [Node],
+    }
+
+    pub struct Block {
+        text: String,
+        raw: String,
+        inline_codes: Vec<String>,
+    }
+
+    pub struct TableRow {
+        cells: Vec<Block>,
+        raw: String,
+    }
 
     impl Doc {
         pub fn parse(src: &str) -> Self {
@@ -977,30 +1026,259 @@ mod md {
             else {
                 unreachable!("to_mdast always returns Node::Root");
             };
-            Self(root.children)
+            Self {
+                src: src.to_owned(),
+                nodes: root.children,
+            }
+        }
+
+        pub fn as_slice(&self) -> Slice<'_> {
+            Slice {
+                src: &self.src,
+                span: (0, self.src.len()),
+                nodes: &self.nodes,
+            }
+        }
+
+        pub fn section(&self, depth: u8, title: &str) -> Result<Slice<'_>, String> {
+            self.as_slice().section(depth, title)
+        }
+
+        pub fn list_item(&self, prefix: &str) -> Result<Block, String> {
+            self.as_slice().list_item(prefix)
+        }
+
+        pub fn table_row_by_key(&self, first_cell: &str) -> Result<TableRow, String> {
+            self.as_slice().table_row_by_key(first_cell)
+        }
+
+        pub fn prose_paragraphs(&self) -> Vec<Block> {
+            self.as_slice().prose_paragraphs()
+        }
+
+        pub fn code_block_after(&self, marker: &str) -> Result<String, String> {
+            self.as_slice().code_block_after(marker)
+        }
+
+        pub fn visible_text(&self) -> String {
+            self.as_slice().visible_text()
+        }
+
+        pub fn has_html_anchor(&self, id: &str) -> bool {
+            self.as_slice().has_html_anchor(id)
+        }
+
+        pub fn check_absent(
+            &self,
+            name: &str,
+            phrases: &[&str],
+            case_insensitive: bool,
+        ) -> Result<(), String> {
+            self.as_slice()
+                .check_absent(name, phrases, case_insensitive)
+        }
+
+        pub fn assert_absent(&self, name: &str, phrases: &[&str], reason: &str) {
+            self.as_slice().assert_absent(name, phrases, reason);
+        }
+
+        pub fn assert_absent_ci(&self, name: &str, phrases: &[&str], reason: &str) {
+            self.as_slice().assert_absent_ci(name, phrases, reason);
         }
     }
 
-    impl Deref for Doc {
-        type Target = [Node];
-
-        fn deref(&self) -> &[Node] {
-            &self.0
+    impl<'a> Slice<'a> {
+        pub fn section(&self, depth: u8, title: &str) -> Result<Slice<'a>, String> {
+            let target = normalize_ws(title);
+            let matches: Vec<usize> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, node)| match node {
+                    Node::Heading(h)
+                        if h.depth == depth && inline_visible_text(&h.children) == target =>
+                    {
+                        Some(idx)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let start = only_one(matches, &format!("h{depth} heading {target:?}"))?;
+            let end = self.nodes[start + 1..]
+                .iter()
+                .position(|node| matches!(node, Node::Heading(h) if h.depth <= depth))
+                .map_or(self.nodes.len(), |off| start + 1 + off);
+            let span_start = self.nodes[start]
+                .position()
+                .map_or(self.span.0, |p| p.end.offset);
+            let span_end = self
+                .nodes
+                .get(end)
+                .and_then(Node::position)
+                .map_or(self.span.1, |p| p.start.offset);
+            Ok(Slice {
+                src: self.src,
+                span: (span_start, span_end),
+                nodes: &self.nodes[start + 1..end],
+            })
         }
-    }
 
-    pub struct Block {
-        text: String,
-        inline_codes: Vec<String>,
+        pub fn paragraph(&self, prefix: &str) -> Result<Block, String> {
+            let norm = normalize_ws(prefix);
+            let matches: Vec<Block> = self
+                .nodes
+                .iter()
+                .filter(|n| matches!(n, Node::Paragraph(_)))
+                .map(|n| Block::from_node(self.src, n))
+                .filter(|b| b.text.starts_with(&norm))
+                .collect();
+            only_one(matches, &format!("paragraph starting with {norm:?}"))
+        }
+
+        pub fn list_item(&self, prefix: &str) -> Result<Block, String> {
+            let norm = normalize_ws(prefix);
+            let mut items = Vec::new();
+            collect_list_items(self.src, self.nodes, &mut items);
+            let matches = items
+                .into_iter()
+                .filter(|b| b.text.starts_with(&norm))
+                .collect();
+            only_one(matches, &format!("list item starting with {norm:?}"))
+        }
+
+        pub fn table_rows(&self) -> Vec<TableRow> {
+            self.nodes
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Table(t) => Some(&t.children),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|r| match r {
+                    Node::TableRow(tr) => Some(TableRow {
+                        cells: tr
+                            .children
+                            .iter()
+                            .filter(|c| matches!(c, Node::TableCell(_)))
+                            .map(|c| Block::from_node(self.src, c))
+                            .collect(),
+                        raw: node_raw(self.src, r).to_owned(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        pub fn table_row(&self, first_cell_prefix: &str) -> Result<TableRow, String> {
+            let norm = normalize_ws(first_cell_prefix);
+            let matches = self
+                .table_rows()
+                .into_iter()
+                .filter(|r| r.cells.first().is_some_and(|c| c.text.starts_with(&norm)))
+                .collect();
+            only_one(matches, &format!("table row starting with {norm:?}"))
+        }
+
+        pub fn table_row_by_key(&self, first_cell: &str) -> Result<TableRow, String> {
+            let norm = normalize_ws(first_cell);
+            let matches = self
+                .table_rows()
+                .into_iter()
+                .filter(|r| r.cells.first().is_some_and(|c| c.text == norm))
+                .collect();
+            only_one(matches, &format!("table row with key {norm:?}"))
+        }
+
+        pub fn prose_paragraphs(&self) -> Vec<Block> {
+            let mut blocks = Vec::new();
+            collect_prose_paragraphs(self.src, self.nodes, &mut blocks);
+            blocks
+        }
+
+        pub fn code_block_after(&self, marker: &str) -> Result<String, String> {
+            let norm = normalize_ws(marker);
+            let visible: Vec<&Node> = self
+                .nodes
+                .iter()
+                .filter(|n| !matches!(n, Node::Html(_)))
+                .collect();
+            let matches = visible
+                .windows(2)
+                .filter_map(|pair| {
+                    if matches!(pair[0], Node::Code(_)) {
+                        return None;
+                    }
+                    let Node::Code(code) = pair[1] else {
+                        return None;
+                    };
+                    let mut text = String::new();
+                    collect_block(pair[0], true, false, &mut text, None);
+                    normalize_ws(&text)
+                        .contains(&norm)
+                        .then(|| code_block_body(self.src, code))
+                })
+                .collect();
+            only_one(matches, &format!("code block after {norm:?}"))
+        }
+
+        pub fn visible_text(&self) -> String {
+            let mut out = String::new();
+            for node in self.nodes {
+                collect_block(node, true, true, &mut out, None);
+            }
+            normalize_ws(&out)
+        }
+
+        pub fn raw_text(&self) -> &'a str {
+            &self.src[self.span.0..self.span.1]
+        }
+
+        pub fn links(&self) -> Vec<&'a str> {
+            let mut urls = Vec::new();
+            collect_links(self.nodes, &mut urls);
+            urls
+        }
+
+        pub fn has_html_anchor(&self, id: &str) -> bool {
+            contains_html_anchor(self.nodes, id)
+        }
+
+        pub fn check_absent(
+            &self,
+            name: &str,
+            phrases: &[&str],
+            case_insensitive: bool,
+        ) -> Result<(), String> {
+            check_absent_text(
+                name,
+                &self.visible_text(),
+                self.raw_text(),
+                phrases,
+                case_insensitive,
+            )
+        }
+
+        pub fn assert_absent(&self, name: &str, phrases: &[&str], reason: &str) {
+            if let Err(err) = self.check_absent(name, phrases, false) {
+                panic!("{err} ({reason})");
+            }
+        }
+
+        pub fn assert_absent_ci(&self, name: &str, phrases: &[&str], reason: &str) {
+            if let Err(err) = self.check_absent(name, phrases, true) {
+                panic!("{err} ({reason})");
+            }
+        }
     }
 
     impl Block {
-        fn from_node(node: &Node) -> Self {
+        fn from_node(src: &str, node: &Node) -> Self {
             let mut out = String::new();
             let mut inline_codes = Vec::new();
             collect_block(node, false, false, &mut out, Some(&mut inline_codes));
             Self {
                 text: normalize_ws(&out),
+                raw: node_raw(src, node).to_owned(),
                 inline_codes,
             }
         }
@@ -1012,10 +1290,12 @@ mod md {
         pub fn has_code(&self, code: &str) -> bool {
             self.inline_codes.iter().any(|c| c == code)
         }
-    }
 
-    pub struct TableRow {
-        cells: Vec<Block>,
+        pub fn assert_absent(&self, name: &str, phrases: &[&str], reason: &str) {
+            if let Err(err) = check_absent_text(name, &self.text, &self.raw, phrases, false) {
+                panic!("{err} ({reason})");
+            }
+        }
     }
 
     impl TableRow {
@@ -1034,165 +1314,73 @@ mod md {
                 .collect::<Vec<_>>()
                 .join(" | ")
         }
+
+        pub fn assert_absent(&self, name: &str, phrases: &[&str], reason: &str) {
+            if let Err(err) = check_absent_text(name, &self.text(), &self.raw, phrases, false) {
+                panic!("{err} ({reason})");
+            }
+        }
     }
 
-    pub trait Query {
-        fn section(&self, depth: u8, title: &str) -> Result<&[Node], String>;
-        fn paragraph(&self, prefix: &str) -> Result<Block, String>;
-        fn list_item(&self, prefix: &str) -> Result<Block, String>;
-        fn table_rows(&self) -> Vec<TableRow>;
-        fn table_row(&self, first_cell_prefix: &str) -> Result<TableRow, String>;
-        fn table_row_by_key(&self, first_cell: &str) -> Result<TableRow, String>;
-        fn prose_blocks(&self) -> Vec<Block>;
-        fn code_block_after(&self, marker: &str) -> Result<String, String>;
-        fn visible_text(&self) -> String;
-        fn links(&self) -> Vec<&str>;
-        fn has_html_anchor(&self, id: &str) -> bool;
+    fn node_raw<'a>(src: &'a str, node: &Node) -> &'a str {
+        node.position()
+            .map_or("", |p| &src[p.start.offset..p.end.offset])
     }
 
-    impl Query for [Node] {
-        fn section(&self, depth: u8, title: &str) -> Result<&[Node], String> {
-            let target = normalize_ws(title);
-            let matches: Vec<usize> = self
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, node)| match node {
-                    Node::Heading(h)
-                        if h.depth == depth && inline_visible_text(&h.children) == target =>
-                    {
-                        Some(idx)
+    fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if indent > 3 {
+            return false;
+        }
+        let run = trimmed.bytes().take_while(|&b| b == ch).count();
+        run >= min_len && trimmed[run..].trim_matches([' ', '\t', '\r']).is_empty()
+    }
+
+    fn code_block_body(src: &str, code: &markdown::mdast::Code) -> String {
+        if let Some(pos) = &code.position {
+            let raw = &src[pos.start.offset..pos.end.offset];
+            let trimmed_open = raw.trim_start_matches(' ');
+            let open_indent = raw.len() - trimmed_open.len();
+            if open_indent <= 3
+                && let Some(&ch) = trimmed_open.as_bytes().first()
+                && matches!(ch, b'`' | b'~')
+            {
+                let fence_len = trimmed_open.bytes().take_while(|&b| b == ch).count();
+                if fence_len >= 3
+                    && let Some(first_nl) = raw.find('\n')
+                {
+                    let body_with_close = &raw[first_nl + 1..];
+                    let body = match body_with_close.rfind('\n') {
+                        Some(last_nl)
+                            if is_closing_fence(&body_with_close[last_nl + 1..], ch, fence_len) =>
+                        {
+                            &body_with_close[..=last_nl]
+                        }
+                        None if is_closing_fence(body_with_close, ch, fence_len) => "",
+                        _ => body_with_close,
+                    };
+                    if open_indent == 0 {
+                        return body.to_owned();
                     }
-                    _ => None,
-                })
-                .collect();
-            let start = only_one(matches, &format!("h{depth} heading {target:?}"))?;
-            let end = self[start + 1..]
-                .iter()
-                .position(|node| matches!(node, Node::Heading(h) if h.depth <= depth))
-                .map_or(self.len(), |off| start + 1 + off);
-            Ok(&self[start + 1..end])
-        }
-
-        fn paragraph(&self, prefix: &str) -> Result<Block, String> {
-            let norm = normalize_ws(prefix);
-            let matches: Vec<Block> = self
-                .iter()
-                .filter(|n| matches!(n, Node::Paragraph(_)))
-                .map(Block::from_node)
-                .filter(|b| b.text.starts_with(&norm))
-                .collect();
-            only_one(matches, &format!("paragraph starting with {norm:?}"))
-        }
-
-        fn list_item(&self, prefix: &str) -> Result<Block, String> {
-            let norm = normalize_ws(prefix);
-            let mut items = Vec::new();
-            collect_list_items(self, &mut items);
-            let matches = items
-                .into_iter()
-                .filter(|b| b.text.starts_with(&norm))
-                .collect();
-            only_one(matches, &format!("list item starting with {norm:?}"))
-        }
-
-        fn table_rows(&self) -> Vec<TableRow> {
-            self.iter()
-                .filter_map(|n| match n {
-                    Node::Table(t) => Some(&t.children),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|r| match r {
-                    Node::TableRow(tr) => Some(TableRow {
-                        cells: tr
-                            .children
-                            .iter()
-                            .filter(|c| matches!(c, Node::TableCell(_)))
-                            .map(Block::from_node)
-                            .collect(),
-                    }),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        fn table_row(&self, first_cell_prefix: &str) -> Result<TableRow, String> {
-            let norm = normalize_ws(first_cell_prefix);
-            let matches = self
-                .table_rows()
-                .into_iter()
-                .filter(|r| r.cells.first().is_some_and(|c| c.text.starts_with(&norm)))
-                .collect();
-            only_one(matches, &format!("table row starting with {norm:?}"))
-        }
-
-        fn table_row_by_key(&self, first_cell: &str) -> Result<TableRow, String> {
-            let norm = normalize_ws(first_cell);
-            let matches = self
-                .table_rows()
-                .into_iter()
-                .filter(|r| r.cells.first().is_some_and(|c| c.text == norm))
-                .collect();
-            only_one(matches, &format!("table row with key {norm:?}"))
-        }
-
-        fn prose_blocks(&self) -> Vec<Block> {
-            let mut blocks = Vec::new();
-            for node in self {
-                match node {
-                    Node::Paragraph(_) => blocks.push(Block::from_node(node)),
-                    Node::List(_) => collect_list_items(std::slice::from_ref(node), &mut blocks),
-                    _ => {}
+                    return body
+                        .split_inclusive('\n')
+                        .map(|line| {
+                            let strip = line
+                                .bytes()
+                                .take(open_indent)
+                                .take_while(|&b| b == b' ')
+                                .count();
+                            &line[strip..]
+                        })
+                        .collect();
                 }
             }
-            blocks
         }
-
-        fn code_block_after(&self, marker: &str) -> Result<String, String> {
-            let norm = normalize_ws(marker);
-            let visible: Vec<&Node> = self
-                .iter()
-                .filter(|n| !matches!(n, Node::Html(_)))
-                .collect();
-            let matches = visible
-                .windows(2)
-                .filter_map(|pair| {
-                    if matches!(pair[0], Node::Code(_)) {
-                        return None;
-                    }
-                    let Node::Code(code) = pair[1] else {
-                        return None;
-                    };
-                    let mut text = String::new();
-                    collect_block(pair[0], true, false, &mut text, None);
-                    normalize_ws(&text).contains(&norm).then(|| {
-                        if code.value.is_empty() || code.value.ends_with('\n') {
-                            code.value.clone()
-                        } else {
-                            format!("{}\n", code.value)
-                        }
-                    })
-                })
-                .collect();
-            only_one(matches, &format!("code block after {norm:?}"))
-        }
-
-        fn visible_text(&self) -> String {
-            let mut out = String::new();
-            for node in self {
-                collect_block(node, true, true, &mut out, None);
-            }
-            normalize_ws(&out)
-        }
-
-        fn links(&self) -> Vec<&str> {
-            let mut urls = Vec::new();
-            collect_links(self, &mut urls);
-            urls
-        }
-
-        fn has_html_anchor(&self, id: &str) -> bool {
-            contains_html_anchor(self, id)
+        if code.value.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", code.value)
         }
     }
 
@@ -1277,15 +1465,31 @@ mod md {
         }
     }
 
-    fn collect_list_items(nodes: &[Node], out: &mut Vec<Block>) {
+    fn collect_list_items(src: &str, nodes: &[Node], out: &mut Vec<Block>) {
         for node in nodes {
             if let Node::List(list) = node {
                 for item in &list.children {
                     if let Node::ListItem(li) = item {
-                        out.push(Block::from_node(item));
-                        collect_list_items(&li.children, out);
+                        out.push(Block::from_node(src, item));
+                        collect_list_items(src, &li.children, out);
                     }
                 }
+            }
+        }
+    }
+
+    fn collect_prose_paragraphs(src: &str, nodes: &[Node], out: &mut Vec<Block>) {
+        for node in nodes {
+            match node {
+                Node::Paragraph(_) => out.push(Block::from_node(src, node)),
+                Node::List(list) => {
+                    for item in &list.children {
+                        if let Node::ListItem(li) = item {
+                            collect_prose_paragraphs(src, &li.children, out);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1771,13 +1975,150 @@ echo hello
     assert!(!child.text().contains("secret") && !child.has_code("secret"));
     assert!(!child.text().contains("Sibling item"));
 
-    // Prose blocks keep parent, child, and sibling items separate.
-    let prose = sec.prose_blocks();
+    // Prose paragraphs keep parent, child, and sibling items separate.
+    let prose = sec.prose_paragraphs();
     assert!(
         prose.iter().any(|b| {
             b.text().starts_with("Child item:") && !b.text().contains("Sibling item:")
         })
     );
+}
+
+#[test]
+fn markdown_ast_regressions_raw_html_list_paragraphs_and_trailing_blank_lines() {
+    // 1. Byte-for-byte fenced code blocks must preserve trailing and leading
+    //    blank lines (including empty vs. single-blank-line blocks).
+    let fenced_cases = "\
+Trailing blank:
+
+```toml
+key = 1
+
+```
+
+Leading blank:
+
+```toml
+
+key = 1
+```
+
+Empty block:
+
+```
+```
+
+Single blank line:
+
+```
+
+```
+";
+    let fenced_doc = md::Doc::parse(fenced_cases);
+    assert_eq!(
+        fenced_doc.code_block_after("Trailing blank:").unwrap(),
+        "key = 1\n\n",
+        "an extra blank line before the closing fence must not be dropped"
+    );
+    assert_eq!(
+        fenced_doc.code_block_after("Leading blank:").unwrap(),
+        "\nkey = 1\n",
+        "an extra blank line after the opening fence must not be dropped"
+    );
+    assert_eq!(
+        fenced_doc.code_block_after("Empty block:").unwrap(),
+        "",
+        "empty fenced block must remain empty"
+    );
+    assert_eq!(
+        fenced_doc.code_block_after("Single blank line:").unwrap(),
+        "\n",
+        "single-blank-line fenced block must preserve its newline"
+    );
+
+    // 2. Multi-paragraph list items must yield each paragraph separately so
+    //    the #79 verification check cannot borrow disposable-guest installed-
+    //    unit evidence from a separate indented paragraph in the same item.
+    let multi_para_item = "\
+- *Separated host channel and guest-file reads:* In **#79** (`2c48ac3`), both
+  native privileged CI jobs (`x86_64` and `aarch64`) passed
+  `docs/isolation-design.md` §6.
+
+  A separate indented paragraph describing disposable-guest installed unit
+  checks for another procedure.
+";
+    let list_doc = md::Doc::parse(multi_para_item);
+    let paras = list_doc.prose_paragraphs();
+    let verify_para = paras
+        .iter()
+        .find(|p| p.text().contains("#79") && p.text().contains("2c48ac3"))
+        .expect("#79 paragraph must be found");
+    assert!(
+        !verify_para.text().contains("disposable-guest")
+            && !verify_para.text().contains("installed unit"),
+        "a separate indented paragraph inside the same list item must not merge into the #79 paragraph: {}",
+        verify_para.text()
+    );
+
+    // 3. Shared negative assertions check both rendered AST text and
+    //    normalized raw source, catching visible claims inside raw HTML blocks
+    //    as well as stale directives/phrases inside HTML comments at document,
+    //    section, and block scope.
+    let html_block_doc = md::Doc::parse(
+        "\
+## Security
+
+<div>
+The CVM profile permits an unrestricted socketpair.
+</div>
+",
+    );
+    assert!(
+        html_block_doc
+            .check_absent("fixture.md", &["unrestricted socketpair"], false)
+            .is_err(),
+        "visible text inside a raw HTML <div> block must be caught by negative assertions"
+    );
+    assert!(
+        html_block_doc
+            .section(2, "Security")
+            .unwrap()
+            .check_absent("fixture.md §Security", &["unrestricted socketpair"], false)
+            .is_err(),
+        "section-scoped negative assertions must also catch raw HTML <div> blocks"
+    );
+
+    let commented_stale_doc = md::Doc::parse(
+        "\
+## Confinement
+
+<!-- ProtectSystem=no -->
+<!-- allows only `ppoll` -->
+",
+    );
+    assert!(
+        commented_stale_doc
+            .check_absent("fixture.md", &["ProtectSystem=no"], false)
+            .is_err(),
+        "HTML-commented ProtectSystem=no must be caught by negative assertions"
+    );
+    assert!(
+        commented_stale_doc
+            .section(2, "Confinement")
+            .unwrap()
+            .check_absent("fixture.md §Confinement", &["allows only ppoll"], true)
+            .is_err(),
+        "HTML-commented formatted stale phrase must be caught without duplicating phrase lists"
+    );
+
+    let clean_doc = md::Doc::parse("## Confinement\n\nUses `ProtectSystem=strict`.\n");
+    clean_doc
+        .check_absent(
+            "fixture.md",
+            &["ProtectSystem=no", "unrestricted socketpair"],
+            false,
+        )
+        .expect("clean document must pass negative assertions");
 }
 
 #[test]
@@ -1812,8 +2153,7 @@ fn cooperative_freeze_ownership_preconditions_and_default_sole_freezer_are_docum
     // OQ-11 (#69): cooperative multi-freezer mode is opt-in via
     // `freeze_ownership_dir` with explicit deployment preconditions, while
     // omitting it retains the documented sole-freezer restriction.
-    let readme_raw = read("packaging/README.md");
-    let readme_doc = md::Doc::parse(&readme_raw);
+    let readme_doc = md::Doc::parse(&read("packaging/README.md"));
     let readme = readme_doc.visible_text();
     let design = md::Doc::parse(&read("docs/design.md")).visible_text();
     for needle in [
@@ -1835,10 +2175,10 @@ fn cooperative_freeze_ownership_preconditions_and_default_sole_freezer_are_docum
             "packaging/README.md missing cooperative ownership requirement {needle:?}"
         );
     }
-    assert!(
-        !readme.contains("(when unit write confinement is active)")
-            && !md::normalize_ws(&readme_raw).contains("(when unit write confinement is active)"),
-        "packaging/README.md must not treat unit write confinement as optional after #66"
+    readme_doc.assert_absent(
+        "packaging/README.md",
+        &["(when unit write confinement is active)"],
+        "must not treat unit write confinement as optional after #66",
     );
     // #82: the writable-object inventory must qualify `/run/qeminga` as the
     // default writable ordinary-file directory on pre-start mounts and link to

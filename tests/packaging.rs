@@ -1327,61 +1327,26 @@ mod md {
             .map_or("", |p| &src[p.start.offset..p.end.offset])
     }
 
-    fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
-        let trimmed = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed.len();
-        if indent > 3 {
-            return false;
-        }
-        let run = trimmed.bytes().take_while(|&b| b == ch).count();
-        run >= min_len && trimmed[run..].trim_matches([' ', '\t', '\r']).is_empty()
-    }
-
     fn code_block_body(src: &str, code: &markdown::mdast::Code) -> String {
+        if !code.value.is_empty() {
+            // `markdown::to_mdast` already applies CommonMark §4.5 fence
+            // deindentation and strips the single line ending before the
+            // closing fence, so any trailing `\n` still in `code.value`
+            // belongs to the block content.
+            return format!("{}\n", code.value);
+        }
+        // When `code.value` is empty, `trim_eol(true, true)` collapses both an
+        // empty fenced block and a single-blank-line fenced block to `""`.
+        // Inspect the source span to distinguish the two.
         if let Some(pos) = &code.position {
             let raw = &src[pos.start.offset..pos.end.offset];
-            let trimmed_open = raw.trim_start_matches(' ');
-            let open_indent = raw.len() - trimmed_open.len();
-            if open_indent <= 3
-                && let Some(&ch) = trimmed_open.as_bytes().first()
-                && matches!(ch, b'`' | b'~')
+            if let Some(first_nl) = raw.find('\n')
+                && raw[first_nl + 1..].contains('\n')
             {
-                let fence_len = trimmed_open.bytes().take_while(|&b| b == ch).count();
-                if fence_len >= 3
-                    && let Some(first_nl) = raw.find('\n')
-                {
-                    let body_with_close = &raw[first_nl + 1..];
-                    let body = match body_with_close.rfind('\n') {
-                        Some(last_nl)
-                            if is_closing_fence(&body_with_close[last_nl + 1..], ch, fence_len) =>
-                        {
-                            &body_with_close[..=last_nl]
-                        }
-                        None if is_closing_fence(body_with_close, ch, fence_len) => "",
-                        _ => body_with_close,
-                    };
-                    if open_indent == 0 {
-                        return body.to_owned();
-                    }
-                    return body
-                        .split_inclusive('\n')
-                        .map(|line| {
-                            let strip = line
-                                .bytes()
-                                .take(open_indent)
-                                .take_while(|&b| b == b' ')
-                                .count();
-                            &line[strip..]
-                        })
-                        .collect();
-                }
+                return "\n".to_owned();
             }
         }
-        if code.value.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", code.value)
-        }
+        String::new()
     }
 
     fn only_one<T>(mut items: Vec<T>, desc: &str) -> Result<T, String> {
@@ -2013,6 +1978,27 @@ Single blank line:
 ```
 
 ```
+
+Two blank lines:
+
+```
+
+
+```
+
+Indented fences and body:
+
+  ```
+  SUBSYSTEM==\"virtio-ports\", \\
+      OWNER=\"qeminga\"
+  ```
+
+Indented fences only:
+
+  ```
+SUBSYSTEM==\"virtio-ports\", \\
+    OWNER=\"qeminga\"
+  ```
 ";
     let fenced_doc = md::Doc::parse(fenced_cases);
     assert_eq!(
@@ -2034,6 +2020,25 @@ Single blank line:
         fenced_doc.code_block_after("Single blank line:").unwrap(),
         "\n",
         "single-blank-line fenced block must preserve its newline"
+    );
+    assert_eq!(
+        fenced_doc.code_block_after("Two blank lines:").unwrap(),
+        "\n\n",
+        "two-blank-line fenced block must preserve both newlines"
+    );
+    assert_eq!(
+        fenced_doc
+            .code_block_after("Indented fences and body:")
+            .unwrap(),
+        "SUBSYSTEM==\"virtio-ports\", \\\n    OWNER=\"qeminga\"\n",
+        "indenting both fences and body by two spaces must strip the fence indent per CommonMark §4.5"
+    );
+    assert_eq!(
+        fenced_doc
+            .code_block_after("Indented fences only:")
+            .unwrap(),
+        "SUBSYSTEM==\"virtio-ports\", \\\n  OWNER=\"qeminga\"\n",
+        "indenting only the fences by two spaces must strip two spaces from indented body lines per CommonMark §4.5"
     );
 
     // 2. Multi-paragraph list items must yield each paragraph separately so

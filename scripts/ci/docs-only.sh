@@ -11,9 +11,11 @@
 set -euo pipefail
 
 # Markdown that tests read: tests/packaging.rs parses the design's
-# configuration block, the packaging README, and the root README, so a
-# change to any of them can turn a test red and must run the suite.
-READ_BY_TESTS="README.md docs/design.md packaging/README.md"
+# configuration block, the packaging README, and the root README, and
+# tests/kvm_runner_setup.rs + tests/libvirt_kvm_aws_arm64.rs parse
+# docs/testing.md, so a change to any of them can turn a test red and
+# must run the suite.
+READ_BY_TESTS="README.md docs/design.md docs/testing.md packaging/README.md"
 
 n=0
 while IFS= read -r path; do

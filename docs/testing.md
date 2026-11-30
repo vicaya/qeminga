@@ -165,6 +165,222 @@ runners on every code-changing push to `main`, pull request, and
   undocumented capability without an SLA, the hosted TCG smoke lane
   (`.github/workflows/libvirt-tcg.yml`) stays alongside it.
 
+### AWS EC2 arm64 Spot KVM smoke lane (nightly CI)
+
+`.github/workflows/libvirt-kvm-aws-arm64.yml` (backed by
+`scripts/ci/libvirt-kvm-aws-arm64.sh`) exercises real hardware-accelerated
+`aarch64` (`arm64`) KVM on an ephemeral AWS EC2 Spot instance (default
+`c6g.metal`, Graviton bare metal — AWS nested virtualization is x86-only, so
+arm64 `/dev/kvm` requires `.metal` unless AWS adds virtual arm64 nested
+virtualization later):
+
+- **Schedule & change gating:** triggers nightly (`schedule`, 04:17 UTC) and on
+  manual `workflow_dispatch` (never `pull_request`, `pull_request_target`, or
+  comments). The read-only `gate` job skips cleanly (exit `0`, zero AWS calls,
+  zero arm64 build minutes) when `AWS_KVM_ARM64_ROLE_ARN` is unset or the ref
+  is not `refs/heads/main`. On `schedule` (and on `workflow_dispatch` with
+  `only_if_changed=true`), `gate` inspects the newest non-expired
+  `libvirt-kvm-aws-arm64` artifact whose run of this workflow on `main` had a
+  passing `kvm` job: if `main` has not moved or only changed Markdown files
+  outside `scripts/ci/docs-only.sh`'s test-read set, the nightly run skips
+  cleanly.
+- **OIDC workload identity federation (zero static keys):** workflow-level
+  permissions are `{}`; `id-token: write` is granted strictly to the `kvm` job,
+  which assumes `AWS_KVM_ARM64_ROLE_ARN` via a commit-SHA-pinned
+  `aws-actions/configure-aws-credentials` step. The Spot EC2 instance itself
+  has **no IAM instance profile** and enforces IMDSv2 with hop limit 1
+  (`HttpTokens=required,HttpPutResponseHopLimit=1`).
+- **Ephemeral host hardening & cost safety:** `launch` verifies every
+  configured instance type supports `arm64`, resolves the latest Canonical
+  (`099720109477`) Ubuntu 24.04 arm64 EBS GP3 AMI (unless
+  `AWS_KVM_ARM64_AMI_ID` is set), generates fresh per-run Ed25519 client and
+  host keys, creates a temporary Security Group allowing TCP/22 strictly from
+  the GitHub-hosted runner's current egress `/32`, requests a one-time Spot
+  instance (30 GiB encrypted GP3 root volume with `DeleteOnTermination=true`,
+  `InstanceInitiatedShutdownBehavior=terminate`, falling back across available
+  AZs and comma-separated instance types on Spot capacity errors), arms a
+  70-minute dead-man `/sbin/poweroff` timer in cloud-init (requiring at least
+  one timer scheduler to succeed before marking the host ready, so even a lost
+  runner cannot leave a host billing), and connects with
+  `StrictHostKeyChecking=yes` pinned to the ephemeral host key as unprivileged
+  `qeminga-ci` (group `kvm`, no `sudo`). `run-smoke` reuses
+  `scripts/ci/libvirt-kvm-smoke.sh` under `qemu:///session`, extracts only
+  allowlisted regular evidence files, and `teardown` (`if: always()`)
+  unconditionally terminates the instance and deletes the temporary Security
+  Group (reconciling orphaned IDs via persisted client tokens and group name
+  even if a `CreateSecurityGroup` or `RunInstances` reply was lost) before
+  local `ensure-result`, `stage-evidence`, upload, and `verify-pass` run.
+
+**Configuration (Repository Secrets / Variables & `workflow_dispatch` inputs):**
+
+| Setting | Kind | Default | Purpose |
+|---|---|---|---|
+| `AWS_KVM_ARM64_ROLE_ARN` | Secret or Variable | *(unset -> skip)* | AWS IAM role ARN assumed via GitHub OIDC. Workflow skips cleanly when unset. |
+| `AWS_KVM_ARM64_REGION` / `inputs.region` | Variable / Input | `us-east-1` | Target AWS region. |
+| `AWS_KVM_ARM64_INSTANCE_TYPE` / `inputs.instance_type` | Variable / Input | `c6g.metal` | EC2 arm64 instance type or comma-separated fallback list (e.g. `c6g.metal,c7g.metal,m6g.metal`). |
+| `AWS_KVM_ARM64_SUBNET_ID` | Variable (optional) | *(default VPC public subnets)* | Pin a specific public subnet ID (required if the region has no default VPC). |
+| `AWS_KVM_ARM64_AMI_ID` | Variable (optional) | *(latest Canonical 24.04 arm64 GP3)* | Explicit arm64 Ubuntu 24.04 AMI ID override. |
+| `AWS_KVM_ARM64_SPOT_MAX_PRICE` | Variable (optional) | *(AWS Spot default)* | Optional hourly USD Spot cap (e.g. `1.50`). |
+
+**Minimum AWS IAM OIDC trust policy** (attach to the IAM role in
+`AWS_KVM_ARM64_ROLE_ARN` after adding GitHub's `token.actions.githubusercontent.com`
+OIDC identity provider with audience `sts.amazonaws.com`):
+
+`vicaya/qeminga` uses GitHub's immutable OIDC subject format (`@<owner_id>` /
+`@<repo_id>`). For forks or other repositories, inspect your exact subject
+prefix with `gh api repos/OWNER/REPO/actions/oidc/customization/sub` (and your
+numeric repository ID) before installing the policy. Because `kvm` is a direct
+job in `.github/workflows/libvirt-kvm-aws-arm64.yml` rather than a reusable
+workflow, scope the trust policy with `sub`, `repository_id`, `ref`, and
+`workflow` (matching the workflow's top-level `name:`), not `job_workflow_ref`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:vicaya@11239/qeminga@1336322369:ref:refs/heads/main",
+          "token.actions.githubusercontent.com:repository_id": "1336322369",
+          "token.actions.githubusercontent.com:ref": "refs/heads/main",
+          "token.actions.githubusercontent.com:workflow": "libvirt KVM smoke (AWS EC2 arm64 Spot)"
+        }
+      }
+    }
+  ]
+}
+```
+
+**One-time AWS account prerequisite for Spot:** on an AWS account that has
+never launched an EC2 Spot instance before, an account administrator must ensure
+the `AWSServiceRoleForEC2Spot` service-linked role exists once (so the nightly
+CI role keeps strictly EC2-only permissions with zero `iam:*` actions):
+
+```sh
+aws iam get-role --role-name AWSServiceRoleForEC2Spot >/dev/null 2>&1 \
+  || aws iam create-service-linked-role --aws-service-name spot.amazonaws.com
+```
+
+**Minimum AWS IAM permissions policy** (EC2-only, zero `iam:*` / `iam:PassRole`,
+zero S3/SSM; destructive actions scoped strictly to resources tagged
+`qeminga-managed=true` and `qeminga-workflow=libvirt-kvm-aws-arm64`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadOnlyDiscovery",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeImages",
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceTypes",
+        "ec2:DescribeInstanceTypeOfferings",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeVpcs"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CreateTaggedSecurityGroup",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSecurityGroup",
+      "Resource": "arn:aws:ec2:*:<ACCOUNT_ID>:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/qeminga-managed": "true",
+          "aws:RequestTag/qeminga-workflow": "libvirt-kvm-aws-arm64"
+        }
+      }
+    },
+    {
+      "Sid": "LaunchTaggedSpotInstance",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:*:<ACCOUNT_ID>:instance/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/qeminga-managed": "true",
+          "aws:RequestTag/qeminga-workflow": "libvirt-kvm-aws-arm64"
+        }
+      }
+    },
+    {
+      "Sid": "LaunchDependencies",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateSecurityGroup",
+        "ec2:RunInstances"
+      ],
+      "Resource": [
+        "arn:aws:ec2:*:<ACCOUNT_ID>:vpc/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:subnet/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:network-interface/*",
+        "arn:aws:ec2:*::image/*"
+      ]
+    },
+    {
+      "Sid": "TagCreatedResources",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:*:<ACCOUNT_ID>:security-group/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:instance/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": ["CreateSecurityGroup", "RunInstances"]
+        }
+      }
+    },
+    {
+      "Sid": "ManageAndTeardownOwnedResources",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:DeleteSecurityGroup",
+        "ec2:TerminateInstances"
+      ],
+      "Resource": [
+        "arn:aws:ec2:*:<ACCOUNT_ID>:security-group/*",
+        "arn:aws:ec2:*:<ACCOUNT_ID>:instance/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/qeminga-managed": "true",
+          "aws:ResourceTag/qeminga-workflow": "libvirt-kvm-aws-arm64"
+        }
+      }
+    },
+    {
+      "Sid": "AttachOwnedSecurityGroupOnLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:<ACCOUNT_ID>:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/qeminga-managed": "true",
+          "aws:ResourceTag/qeminga-workflow": "libvirt-kvm-aws-arm64"
+        }
+      }
+    }
+  ]
+}
+```
+
 ### Self-hosted KVM smoke lane & community runner setup (x86_64 and arm64)
 
 `.github/workflows/libvirt-kvm.yml` (calling `.github/workflows/libvirt-kvm-lane.yml`

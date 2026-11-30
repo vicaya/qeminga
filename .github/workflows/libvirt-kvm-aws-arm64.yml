@@ -1,0 +1,315 @@
+# Nightly libvirt + QEMU KVM smoke lane (#53, AC16) on an ephemeral AWS EC2
+# arm64 Spot instance authenticated via GitHub Actions OIDC workload identity
+# federation (role-to-assume, zero static AWS keys).
+#
+# GitHub-hosted arm64 runners (`ubuntu-24.04-arm`) do not expose `/dev/kvm`.
+# This workflow runs nightly (and on manual `workflow_dispatch`) on `main`:
+#   1. `gate` skips cleanly (exit 0) when `AWS_KVM_ARM64_ROLE_ARN` is unset
+#      (in either Repository Secrets or Variables), validates configured
+#      region and instance type(s), and on `schedule` skips when `main` has
+#      no non-docs-only changes since the last passing arm64 KVM run.
+#   2. `candidate` builds `cargo build --release --locked --features seccomp`
+#      natively on `ubuntu-24.04-arm` and anchors its SHA-256 via job output.
+#   3. `kvm` assumes the configured AWS IAM role via OIDC (`id-token: write`
+#      scoped strictly to this job), launches a one-time arm64 Spot EC2
+#      instance (default `c6g.metal`, IMDSv2 required with hop limit 1, zero
+#      IAM instance profile, ephemeral Ed25519 host+client SSH keys, temporary
+#      `${RUNNER_IP}/32:22` security group, 70-minute dead-man poweroff timer),
+#      executes `scripts/ci/libvirt-kvm-smoke.sh` unprivileged under
+#      `qemu:///session`, retrieves only allowlisted evidence files, always
+#      terminates the EC2 instance and deletes the ephemeral security group,
+#      and verifies a validated passing `result.json` locally.
+#
+# Security: NEVER triggered by pull_request, pull_request_target, or comments.
+# `tests/libvirt_kvm_aws_arm64.rs` and `tests/libvirt_kvm.rs` verify this
+# workflow's shape and `scripts/ci/libvirt-kvm-aws-arm64.sh` offline.
+name: libvirt KVM smoke (AWS EC2 arm64 Spot)
+
+on:
+  schedule:
+    - cron: "17 4 * * *" # nightly, 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      region:
+        description: AWS region override (defaults to vars.AWS_KVM_ARM64_REGION or us-east-1)
+        type: string
+        default: ""
+      instance_type:
+        description: EC2 arm64 instance type or comma-separated fallback list (defaults to vars.AWS_KVM_ARM64_INSTANCE_TYPE or c6g.metal)
+        type: string
+        default: ""
+      only_if_changed:
+        description: Skip if main has no non-docs changes since the last passing arm64 KVM run
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: libvirt-kvm-aws-arm64
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
+jobs:
+  gate:
+    name: check config & main changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_run: ${{ steps.decision.outputs.should_run }}
+      region: ${{ steps.config.outputs.region }}
+      instance_type: ${{ steps.config.outputs.instance_type }}
+      subnet_id: ${{ steps.config.outputs.subnet_id }}
+      ami_id: ${{ steps.config.outputs.ami_id }}
+      spot_max_price: ${{ steps.config.outputs.spot_max_price }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check AWS OIDC role and region/instance configuration
+        id: config
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_KVM_ARM64_ROLE_ARN || vars.AWS_KVM_ARM64_ROLE_ARN }}
+          AWS_REGION_INPUT: ${{ inputs.region }}
+          AWS_REGION_VAR: ${{ vars.AWS_KVM_ARM64_REGION }}
+          AWS_INSTANCE_TYPE_INPUT: ${{ inputs.instance_type }}
+          AWS_INSTANCE_TYPE_VAR: ${{ vars.AWS_KVM_ARM64_INSTANCE_TYPE }}
+          AWS_SUBNET_ID_VAR: ${{ vars.AWS_KVM_ARM64_SUBNET_ID }}
+          AWS_AMI_ID_VAR: ${{ vars.AWS_KVM_ARM64_AMI_ID }}
+          AWS_SPOT_MAX_PRICE_VAR: ${{ vars.AWS_KVM_ARM64_SPOT_MAX_PRICE }}
+        run: |
+          scripts/ci/libvirt-kvm-aws-arm64.sh check-config \
+            --ref "$GITHUB_REF" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Check whether main changed since last passing arm64 KVM run
+        id: changes
+        if: steps.config.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ONLY_IF_CHANGED: ${{ inputs.only_if_changed }}
+        run: |
+          scripts/ci/libvirt-kvm-aws-arm64.sh should-run \
+            --event "$EVENT_NAME" \
+            --only-if-changed "$ONLY_IF_CHANGED" \
+            --repo "$GITHUB_REPOSITORY" \
+            --head-sha "$GITHUB_SHA" \
+            --workflow-path ".github/workflows/libvirt-kvm-aws-arm64.yml" \
+            --artifact-name "libvirt-kvm-aws-arm64" \
+            --job-name "libvirt KVM smoke (AWS EC2 arm64 Spot)" \
+            --repo-dir "." \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Record gate decision
+        id: decision
+        env:
+          CONFIGURED: ${{ steps.config.outputs.configured }}
+          SKIP_REASON: ${{ steps.config.outputs.skip_reason }}
+          CHANGES_RUN: ${{ steps.changes.outputs.should_run }}
+          CHANGES_REASON: ${{ steps.changes.outputs.reason }}
+          LAST_SHA: ${{ steps.changes.outputs.last_tested_sha }}
+          REGION: ${{ steps.config.outputs.region }}
+          INSTANCE_TYPE: ${{ steps.config.outputs.instance_type }}
+        run: |
+          if [ "$CONFIGURED" != "true" ]; then
+            should_run="false"
+            reason="$SKIP_REASON"
+          elif [ "$CHANGES_RUN" = "true" ]; then
+            should_run="true"
+            reason="$CHANGES_REASON"
+          else
+            should_run="false"
+            reason="$CHANGES_REASON"
+          fi
+          echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
+          {
+            echo "## AWS EC2 arm64 KVM gate"
+            echo
+            echo "- Decision: \`$should_run\`"
+            echo "- Reason: $reason"
+            if [ "$CONFIGURED" = "true" ]; then
+              echo "- Region: \`$REGION\`"
+              echo "- Instance type(s): \`$INSTANCE_TYPE\`"
+              if [ -n "$LAST_SHA" ]; then
+                echo "- Last passing commit: \`$LAST_SHA\`"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  candidate:
+    name: candidate (aarch64)
+    needs: gate
+    if: github.ref == 'refs/heads/main' && needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: The runner is a native aarch64 machine
+        run: |
+          test "$(uname -m)" = "aarch64"
+          test "$RUNNER_ARCH" = "ARM64"
+          rustc -vV | grep -qx "host: aarch64-unknown-linux-gnu"
+      - name: Release build
+        run: cargo build --release --locked --features seccomp
+      - name: Digest of the built binary
+        id: digest
+        run: echo "sha256=$(sha256sum target/release/qeminga | cut -d' ' -f1)" | tee -a "$GITHUB_OUTPUT"
+      - name: Candidate and manifest
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked | jq -r '.packages[] | select(.name == "qeminga") | .version')
+          scripts/ci/libvirt-kvm-smoke.sh manifest --out candidate \
+            --binary target/release/qeminga --arch aarch64 --source-sha "$GITHUB_SHA" \
+            --version "$version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --runner ubuntu-24.04-arm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-kvm-aws-arm64
+          path: candidate/
+          if-no-files-found: error
+
+  kvm:
+    name: libvirt KVM smoke (AWS EC2 arm64 Spot)
+    needs: [gate, candidate]
+    if: github.ref == 'refs/heads/main' && needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARCH: aarch64
+      QEMINGA_E2E_CONNECT: qemu:///session
+    steps:
+      - name: Prepare per-run output and AWS state directories
+        id: prep_out
+        run: |
+          out="${RUNNER_TEMP:?}/libvirt-kvm-aws-arm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          aws_state="${RUNNER_TEMP:?}/libvirt-kvm-aws-state-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf -- "$out" "$aws_state"
+          mkdir -p -m 0700 "$out" "$aws_state"
+          {
+            echo "OUT=$out"
+            echo "AWS_STATE_DIR=$aws_state"
+          } >> "$GITHUB_ENV"
+      - id: checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-kvm-aws-arm64
+          path: candidate
+      - name: Configure AWS credentials via OIDC (assume role)
+        id: aws_auth
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ secrets.AWS_KVM_ARM64_ROLE_ARN || vars.AWS_KVM_ARM64_ROLE_ARN }}
+          aws-region: ${{ needs.gate.outputs.region }}
+          role-session-name: qeminga-kvm-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          mask-aws-account-id: true
+      - name: Launch ephemeral arm64 Spot EC2 host
+        env:
+          AWS_REGION: ${{ needs.gate.outputs.region }}
+          AWS_INSTANCE_TYPE: ${{ needs.gate.outputs.instance_type }}
+          AWS_SUBNET_ID: ${{ needs.gate.outputs.subnet_id }}
+          AWS_AMI_ID: ${{ needs.gate.outputs.ami_id }}
+          AWS_SPOT_MAX_PRICE: ${{ needs.gate.outputs.spot_max_price }}
+        run: |
+          args=(
+            --state-dir "$AWS_STATE_DIR"
+            --region "$AWS_REGION"
+            --instance-type "$AWS_INSTANCE_TYPE"
+            --run-id "$GITHUB_RUN_ID"
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+          )
+          [ -z "$AWS_SUBNET_ID" ] || args+=(--subnet-id "$AWS_SUBNET_ID")
+          [ -z "$AWS_AMI_ID" ] || args+=(--ami-id "$AWS_AMI_ID")
+          [ -z "$AWS_SPOT_MAX_PRICE" ] || args+=(--spot-max-price "$AWS_SPOT_MAX_PRICE")
+          scripts/ci/libvirt-kvm-aws-arm64.sh launch "${args[@]}"
+      - name: Boot, prove KVM, install, AC16, agent shutdown on EC2 arm64 Spot
+        env:
+          EXPECT_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          scripts/ci/libvirt-kvm-aws-arm64.sh run-smoke \
+            --state-dir "$AWS_STATE_DIR" \
+            --candidate candidate \
+            --source-sha "$GITHUB_SHA" \
+            --expect-sha256 "$EXPECT_SHA256" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --out "$OUT"
+      - name: Terminate EC2 Spot instance and delete ephemeral security group
+        if: always() && steps.prep_out.outcome == 'success' && steps.checkout.outcome == 'success' && steps.aws_auth.outcome == 'success' && env.AWS_STATE_DIR != ''
+        env:
+          AWS_REGION: ${{ needs.gate.outputs.region }}
+        run: |
+          scripts/ci/libvirt-kvm-aws-arm64.sh teardown \
+            --state-dir "$AWS_STATE_DIR" \
+            --region "$AWS_REGION"
+      - name: Record structured failure if run did not produce result.json
+        id: ensure_result
+        if: always() && steps.prep_out.outcome == 'success' && steps.checkout.outcome == 'success' && env.OUT != ''
+        env:
+          EXPECT_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          scripts/ci/libvirt-kvm-smoke.sh ensure-result --out "$OUT" \
+            --arch "$ARCH" --source-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expect-sha256 "$EXPECT_SHA256"
+      - name: Stage verified allowlisted evidence for upload
+        id: stage_evidence
+        if: always() && steps.prep_out.outcome == 'success' && steps.checkout.outcome == 'success' && steps.ensure_result.outcome == 'success' && env.OUT != ''
+        env:
+          EXPECT_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          stage="${RUNNER_TEMP:?}/libvirt-kvm-aws-arm64-stage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+          scripts/ci/libvirt-kvm-smoke.sh stage-evidence --out "$OUT" --stage "$stage" \
+            --arch "$ARCH" --source-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expect-sha256 "$EXPECT_SHA256"
+          echo "dir=$stage" >> "$GITHUB_OUTPUT"
+      - name: Result summary
+        if: always() && steps.prep_out.outcome == 'success' && steps.checkout.outcome == 'success' && steps.ensure_result.outcome == 'success' && steps.stage_evidence.outcome == 'success' && steps.stage_evidence.outputs.dir != ''
+        env:
+          STAGE_DIR: ${{ steps.stage_evidence.outputs.dir }}
+          AWS_REGION: ${{ needs.gate.outputs.region }}
+          AWS_INSTANCE_TYPE: ${{ needs.gate.outputs.instance_type }}
+        run: |
+          result_json="$(python3 -IB scripts/ci/libvirt_kvm_sysfs.py read-session-evidence-stdout "$STAGE_DIR" result.json)"
+          {
+            echo "## libvirt KVM smoke (AWS EC2 arm64 Spot — $AWS_REGION / $AWS_INSTANCE_TYPE)"
+            echo
+            echo '```json'
+            printf '%s\n' "$result_json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evidence
+        if: always() && steps.prep_out.outcome == 'success' && steps.ensure_result.outcome == 'success' && steps.stage_evidence.outcome == 'success' && steps.stage_evidence.outputs.dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: libvirt-kvm-aws-arm64
+          path: ${{ steps.stage_evidence.outputs.dir }}/
+          if-no-files-found: error
+      - name: Require validated passing result.json
+        env:
+          STAGE_DIR: ${{ steps.stage_evidence.outputs.dir }}
+          EXPECT_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: |
+          scripts/ci/libvirt-kvm-smoke.sh verify-pass --out "$STAGE_DIR" \
+            --arch "$ARCH" --source-sha "$GITHUB_SHA" \
+            --expect-sha256 "$EXPECT_SHA256"

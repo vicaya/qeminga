@@ -151,19 +151,16 @@ fn docs_only(paths: &[&str]) -> bool {
 
 #[test]
 fn markdown_no_check_reads_is_documentation_only() {
-    assert!(docs_only(&[
-        "docs/tasks.md",
-        "docs/testing.md",
-        "CHANGELOG.md",
-        "AGENTS.md",
-    ]));
+    assert!(docs_only(&["docs/tasks.md", "CHANGELOG.md", "AGENTS.md"]));
 }
 
 #[test]
 fn markdown_a_test_parses_is_code() {
-    // tests/packaging.rs reads design blocks, the packaging README, and README.md.
+    // tests/packaging.rs reads design blocks, the packaging README, and README.md;
+    // tests/kvm_runner_setup.rs and tests/libvirt_kvm_aws_arm64.rs parse docs/testing.md.
     assert!(!docs_only(&["README.md"]));
     assert!(!docs_only(&["docs/design.md"]));
+    assert!(!docs_only(&["docs/testing.md"]));
     assert!(!docs_only(&["docs/tasks.md", "packaging/README.md"]));
 }
 

@@ -1302,7 +1302,7 @@ terminate_and_wait_instances() {
 }
 
 # Attempt to delete an ephemeral security group once.
-# Returns: 0 (deleted or already absent), 2 (DependencyViolation), 1 (other error).
+# Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound), 1 (other error).
 attempt_delete_sg() {
     local region="$1" sg_id="$2" state_dir="$3"
     local sg_err="" err_text=""
@@ -1315,7 +1315,7 @@ attempt_delete_sg() {
     rm -f "$sg_err"
     case "$err_text" in
         *InvalidGroup.NotFound*)
-            return 0
+            return 3
             ;;
         *DependencyViolation*)
             return 2
@@ -1325,6 +1325,19 @@ attempt_delete_sg() {
             return 1
             ;;
     esac
+}
+
+save_state_kv_nonempty() {
+    local state_dir="$1"
+    shift
+    local -a entries=()
+    local kv=""
+    for kv in "$@"; do
+        if [ -n "${kv#*=}" ]; then
+            entries+=("$kv")
+        fi
+    done
+    write_state_env "$state_dir" "${entries[@]}"
 }
 
 cmd_teardown() {
@@ -1346,59 +1359,93 @@ cmd_teardown() {
         return 0
     fi
 
-    local region="" vpc_id="" sg_name="" instance_id="" sg_id="" client_tokens=""
-    local sg_create_state="" run_state=""
+    local region="" vpc_id="" sg_name="" ami_id="" run_id="" run_attempt=""
+    local sg_id="" sg_create_state="" client_tokens="" run_state=""
+    local instance_id="" instance_type="" subnet_id="" az="" public_ip=""
     region="$(read_state_key "$state_file" "REGION")"
     [ -n "$region" ] || region="$region_arg"
     [ -n "$region" ] && check_region "$region"
     vpc_id="$(read_state_key "$state_file" "VPC_ID")"
     sg_name="$(read_state_key "$state_file" "SG_NAME")"
-    instance_id="$(read_state_key "$state_file" "INSTANCE_ID")"
+    ami_id="$(read_state_key "$state_file" "AMI_ID")"
+    run_id="$(read_state_key "$state_file" "RUN_ID")"
+    run_attempt="$(read_state_key "$state_file" "RUN_ATTEMPT")"
     sg_id="$(read_state_key "$state_file" "SG_ID")"
-    client_tokens="$(read_state_key "$state_file" "CLIENT_TOKENS")"
     sg_create_state="$(read_state_key "$state_file" "SG_CREATE_STATE")"
+    client_tokens="$(read_state_key "$state_file" "CLIENT_TOKENS")"
     run_state="$(read_state_key "$state_file" "RUN_STATE")"
+    instance_id="$(read_state_key "$state_file" "INSTANCE_ID")"
+    instance_type="$(read_state_key "$state_file" "INSTANCE_TYPE")"
+    subnet_id="$(read_state_key "$state_file" "SUBNET_ID")"
+    az="$(read_state_key "$state_file" "AZ")"
+    public_ip="$(read_state_key "$state_file" "PUBLIC_IP")"
+
+    persist_teardown_state() {
+        save_state_kv_nonempty "$state_dir" \
+            "REGION=$region" \
+            "VPC_ID=$vpc_id" \
+            "SG_NAME=$sg_name" \
+            "AMI_ID=$ami_id" \
+            "RUN_ID=$run_id" \
+            "RUN_ATTEMPT=$run_attempt" \
+            "SG_ID=$sg_id" \
+            "SG_CREATE_STATE=$sg_create_state" \
+            "CLIENT_TOKENS=$client_tokens" \
+            "RUN_STATE=$run_state" \
+            "INSTANCE_ID=$instance_id" \
+            "INSTANCE_TYPE=$instance_type" \
+            "SUBNET_ID=$subnet_id" \
+            "AZ=$az" \
+            "PUBLIC_IP=$public_ip"
+    }
 
     local reconcile_sleep="${QEMINGA_AWS_RECONCILE_SLEEP_SECS:-5}"
     check_number QEMINGA_AWS_RECONCILE_SLEEP_SECS "$reconcile_sleep"
 
-    local rc=0 recovered_instance=0
+    local rc=0
     local -a instance_ids=()
-    if [ -n "$instance_id" ]; then
-        [[ "$instance_id" =~ ^i-[0-9a-f]{8,17}$ ]] || die "corrupt INSTANCE_ID in $state_file"
-        instance_ids+=("$instance_id")
-    elif [ -n "$client_tokens" ]; then
-        [ -n "$region" ] || die "cannot reconcile pending client token(s) without REGION"
-        check_client_tokens "$client_tokens"
-        local inst_attempts=4
-        if [ "$run_state" = "rejected" ]; then
-            inst_attempts=1
-        fi
-        say "reconciling any EC2 instance created for pending client token(s) $client_tokens in $region"
-        local found_instances="" iid=""
-        if found_instances="$(reconcile_instances_for_tokens "$region" "$client_tokens" "$inst_attempts" "$reconcile_sleep")"; then
-            while IFS= read -r iid; do
-                if [ -n "$iid" ]; then
-                    instance_ids+=("$iid")
-                fi
-            done <<<"$found_instances"
-            if [ "${#instance_ids[@]}" -gt 0 ]; then
-                recovered_instance=1
+    if [ "$run_state" != "terminated" ]; then
+        if [ -n "$instance_id" ]; then
+            [[ "$instance_id" =~ ^i-[0-9a-f]{8,17}$ ]] || die "corrupt INSTANCE_ID in $state_file"
+            instance_ids+=("$instance_id")
+        elif [ -n "$client_tokens" ]; then
+            [ -n "$region" ] || die "cannot reconcile pending client token(s) without REGION"
+            check_client_tokens "$client_tokens"
+            local inst_attempts=4
+            if [ "$run_state" = "rejected" ]; then
+                inst_attempts=1
             fi
-        else
-            echo "teardown: error: describe-instances failed while reconciling pending client token(s) $client_tokens" >&2
-            rc=1
+            say "reconciling any EC2 instance created for pending client token(s) $client_tokens in $region"
+            local found_instances="" iid=""
+            if found_instances="$(reconcile_instances_for_tokens "$region" "$client_tokens" "$inst_attempts" "$reconcile_sleep")"; then
+                while IFS= read -r iid; do
+                    if [ -n "$iid" ]; then
+                        instance_ids+=("$iid")
+                    fi
+                done <<<"$found_instances"
+                if [ "${#instance_ids[@]}" -gt 0 ]; then
+                    instance_id="${instance_ids[0]}"
+                    run_state="created"
+                    persist_teardown_state
+                fi
+            else
+                echo "teardown: error: describe-instances failed while reconciling pending client token(s) $client_tokens" >&2
+                rc=1
+            fi
+        fi
+
+        if [ "${#instance_ids[@]}" -gt 0 ]; then
+            [ -n "$region" ] || die "cannot terminate EC2 instance(s) without REGION"
+            if terminate_and_wait_instances "$region" "${instance_ids[@]}"; then
+                run_state="terminated"
+                persist_teardown_state
+            else
+                rc=1
+            fi
         fi
     fi
 
-    if [ "${#instance_ids[@]}" -gt 0 ]; then
-        [ -n "$region" ] || die "cannot terminate EC2 instance(s) without REGION"
-        if ! terminate_and_wait_instances "$region" "${instance_ids[@]}"; then
-            rc=1
-        fi
-    fi
-
-    if [ -z "$sg_id" ] && [ -n "$vpc_id" ] && [ -n "$sg_name" ]; then
+    if [ "$sg_create_state" != "deleted" ] && [ -z "$sg_id" ] && [ -n "$vpc_id" ] && [ -n "$sg_name" ]; then
         [ -n "$region" ] || die "cannot reconcile ephemeral security group without REGION"
         check_vpc_id "$vpc_id"
         check_sg_name "$sg_name"
@@ -1411,6 +1458,8 @@ cmd_teardown() {
         if found_sg="$(reconcile_sg_by_name "$region" "$vpc_id" "$sg_name" "$sg_attempts" "$reconcile_sleep")"; then
             if [ -n "$found_sg" ]; then
                 sg_id="$found_sg"
+                sg_create_state="created"
+                persist_teardown_state
             elif [ "$sg_create_state" != "rejected" ]; then
                 echo "teardown: incomplete cleanup: CreateSecurityGroup outcome was unconfirmed and security group '$sg_name' in VPC '$vpc_id' ($region) was not visible after $sg_attempts lookup attempts; verify and delete manually if it propagates" >&2
                 rc=1
@@ -1421,35 +1470,54 @@ cmd_teardown() {
         fi
     fi
 
-    if [ -n "$sg_id" ]; then
+    if [ "$sg_create_state" != "deleted" ] && [ -n "$sg_id" ]; then
         [ -n "$region" ] || die "cannot delete security group $sg_id without REGION"
         [[ "$sg_id" =~ ^sg-[0-9a-f]{8,17}$ ]] || die "corrupt SG_ID in $state_file"
         say "deleting ephemeral security group $sg_id in $region"
         local sleep_secs="${QEMINGA_AWS_SG_DELETE_SLEEP_SECS:-10}"
         check_number QEMINGA_AWS_SG_DELETE_SLEEP_SECS "$sleep_secs"
-        local attempt sg_deleted=0 del_rc=0 recovered_after_last=0
+        local attempt sg_deleted=0 del_rc=0 not_found_count=0 recovered_after_last=0
         for attempt in $(seq 1 12); do
             if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
                 sg_deleted=1
+                sg_create_state="deleted"
+                persist_teardown_state
                 break
             else
                 del_rc=$?
             fi
+            if [ "$del_rc" -eq 3 ]; then
+                not_found_count=$((not_found_count + 1))
+                if [ "$not_found_count" -ge 4 ]; then
+                    echo "teardown: incomplete cleanup: security group '$sg_id' (${sg_name:-unknown} in $region) returned InvalidGroup.NotFound across $not_found_count delete attempts without confirmed deletion; verify manually in EC2" >&2
+                    break
+                fi
+                echo "security group $sg_id returned InvalidGroup.NotFound (attempt $not_found_count/4); retrying for EC2 propagation..." >&2
+                [ "$reconcile_sleep" -eq 0 ] || sleep "$reconcile_sleep"
+                continue
+            fi
             if [ "$del_rc" -ne 2 ]; then
                 break
             fi
+            not_found_count=0
             echo "security group $sg_id still attached (attempt $attempt/12); retrying..." >&2
-            if [ -z "$instance_id" ] && [ -n "$client_tokens" ]; then
+            if [ "$run_state" != "terminated" ] && [ -z "$instance_id" ] && [ -n "$client_tokens" ]; then
                 check_client_tokens "$client_tokens"
                 local refreshed="" riid=""
                 local -a refresh_ids=()
                 if refreshed="$(reconcile_instances_for_tokens "$region" "$client_tokens" 1 0)"; then
                     while IFS= read -r riid; do
-                        [ -n "$riid" ] && refresh_ids+=("$riid")
+                        if [ -n "$riid" ]; then
+                            refresh_ids+=("$riid")
+                        fi
                     done <<<"$refreshed"
                     if [ "${#refresh_ids[@]}" -gt 0 ]; then
-                        recovered_instance=1
+                        instance_id="${refresh_ids[0]}"
+                        run_state="created"
+                        persist_teardown_state
                         if terminate_and_wait_instances "$region" "${refresh_ids[@]}"; then
+                            run_state="terminated"
+                            persist_teardown_state
                             if [ "$attempt" -eq 12 ]; then
                                 recovered_after_last=1
                             fi
@@ -1468,6 +1536,8 @@ cmd_teardown() {
             say "retrying security group $sg_id deletion once after late instance termination"
             if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
                 sg_deleted=1
+                sg_create_state="deleted"
+                persist_teardown_state
             fi
         fi
         if [ "$sg_deleted" -ne 1 ]; then
@@ -1476,7 +1546,7 @@ cmd_teardown() {
         fi
     fi
 
-    if [ -z "$instance_id" ] && [ -n "$client_tokens" ] && [ "$recovered_instance" -eq 0 ] && [ "$run_state" != "rejected" ]; then
+    if [ -z "$instance_id" ] && [ -n "$client_tokens" ] && [ "$run_state" != "terminated" ] && [ "$run_state" != "rejected" ]; then
         echo "teardown: incomplete cleanup: RunInstances outcome was unconfirmed and no instance was visible for client token(s) '$client_tokens' in $region; verify manually in EC2" >&2
         rc=1
     fi

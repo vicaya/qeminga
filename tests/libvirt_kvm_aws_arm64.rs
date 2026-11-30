@@ -2009,6 +2009,7 @@ case "$args" in
         echo ""
         ;;
     *"ec2 describe-security-groups"*)
+        printf '%s\n' "${AWS_MAX_ATTEMPTS:-unset}" > "$FAKE_SERVER_DIR/sg_desc_max_attempts"
         if [ "${FAKE_DESCRIBE_FAIL:-}" = "sgs" ]; then
             echo 'An error occurred (RequestExpired)' >&2
             exit 254
@@ -2062,37 +2063,51 @@ case "$args" in
     *"ec2 wait instance-terminated"*)
         ;;
     *"ec2 delete-security-group"*)
-        if [ -f "$FAKE_SERVER_DIR/instance" ] && [ ! -f "$FAKE_SERVER_DIR/instance_terminated" ]; then
-            echo 'An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation' >&2
-            exit 254
-        fi
-        dn=0
-        [ -f "$FAKE_SERVER_DIR/sg_del_calls" ] && dn="$(cat "$FAKE_SERVER_DIR/sg_del_calls")"
-        dn=$((dn + 1))
-        echo "$dn" > "$FAKE_SERVER_DIR/sg_del_calls"
-        if [ "${FAKE_DEL_DENIED:-0}" = "1" ]; then
-            echo 'An error occurred (UnauthorizedOperation) when calling the DeleteSecurityGroup operation: You are not authorized to perform this operation.' >&2
-            exit 254
-        fi
-        if [ -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
-            echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
-            exit 254
-        fi
-        if [ "${FAKE_DEL_LOST_REPLY:-0}" = "1" ] && [ "$dn" -eq 1 ]; then
+        max_attempts="${AWS_MAX_ATTEMPTS:-3}"
+        for cli_try in $(seq 1 "$max_attempts"); do
+            if [ -f "$FAKE_SERVER_DIR/instance" ] && [ ! -f "$FAKE_SERVER_DIR/instance_terminated" ]; then
+                echo 'An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation' >&2
+                exit 254
+            fi
+            dn=0
+            [ -f "$FAKE_SERVER_DIR/sg_del_calls" ] && dn="$(cat "$FAKE_SERVER_DIR/sg_del_calls")"
+            dn=$((dn + 1))
+            echo "$dn" > "$FAKE_SERVER_DIR/sg_del_calls"
+            if [ "${FAKE_DEL_DENIED:-0}" = "1" ]; then
+                echo 'An error occurred (UnauthorizedOperation) when calling the DeleteSecurityGroup operation: You are not authorized to perform this operation.' >&2
+                exit 254
+            fi
+            if [ "${FAKE_DEL_RETRY_DENIED:-0}" = "1" ] && [ "$dn" -ge 2 ]; then
+                echo 'An error occurred (UnauthorizedOperation) when calling the DeleteSecurityGroup operation: You are not authorized to perform this operation.' >&2
+                exit 254
+            fi
+            if [ -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
+                echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
+                exit 254
+            fi
+            if [ "${FAKE_DEL_LOST_REPLY:-0}" = "1" ] && [ "$dn" -eq 1 ]; then
+                touch "$FAKE_SERVER_DIR/sg_deleted"
+                if [ "$cli_try" -lt "$max_attempts" ]; then
+                    continue
+                fi
+                echo 'Connection was closed before we received a valid response' >&2
+                exit 255
+            fi
+            if [ "${FAKE_DEL_FAIL_ONCE:-0}" = "1" ] && [ "$dn" -eq 1 ]; then
+                if [ "$cli_try" -lt "$max_attempts" ]; then
+                    continue
+                fi
+                echo 'An error occurred (InternalError) when calling the DeleteSecurityGroup operation' >&2
+                exit 254
+            fi
+            nf_delay="${FAKE_DEL_NOT_FOUND:-0}"
+            if [ "$dn" -le "$nf_delay" ]; then
+                echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
+                exit 254
+            fi
             touch "$FAKE_SERVER_DIR/sg_deleted"
-            echo 'Connection was closed before we received a valid response' >&2
-            exit 255
-        fi
-        if [ "${FAKE_DEL_FAIL_ONCE:-0}" = "1" ] && [ "$dn" -eq 1 ]; then
-            echo 'An error occurred (InternalError) when calling the DeleteSecurityGroup operation' >&2
-            exit 254
-        fi
-        nf_delay="${FAKE_DEL_NOT_FOUND:-0}"
-        if [ "$dn" -le "$nf_delay" ]; then
-            echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
-            exit 254
-        fi
-        touch "$FAKE_SERVER_DIR/sg_deleted"
+            exit 0
+        done
         ;;
     *)
         echo "unexpected aws command: $args" >&2
@@ -3456,4 +3471,132 @@ esac
         "teardown #3 must still reconcile earlier lost-reply delete after transient denial:\n{}",
         text(&td_o3_3)
     );
+
+    // Subcase P: Below-CLI HTTP attempt budget. Even when the caller inherits
+    // AWS_MAX_ATTEMPTS=5, delete-security-group must scope AWS_MAX_ATTEMPTS=1 so a
+    // dropped reply returns the transport error directly to the shell instead of retrying
+    // internally into InvalidGroup.NotFound or UnauthorizedOperation, while keeping
+    // describe-security-groups at the inherited retry budget.
+    let srv_p = tmp.path().join("srv_p");
+    let state_p = tmp.path().join("state_p");
+    let log_p = tmp.path().join("log_p");
+    std::fs::create_dir(&srv_p).unwrap();
+    let launch_p = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_p.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "719",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_p.status.success());
+    let td_p1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_p.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("AWS_MAX_ATTEMPTS", "5"),
+            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
+            ("FAKE_DEL_LOST_REPLY", "1"),
+            ("FAKE_DEL_RETRY_DENIED", "1"),
+            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_p1.status.success());
+    assert_eq!(
+        std::fs::read_to_string(srv_p.join("sg_del_calls"))
+            .unwrap()
+            .trim(),
+        "1",
+        "delete-security-group must issue strictly one HTTP attempt per CLI call"
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv_p.join("sg_desc_max_attempts"))
+            .unwrap()
+            .trim(),
+        "5",
+        "AWS_MAX_ATTEMPTS=1 must remain scoped to delete-security-group"
+    );
+    let kv_p1 = parse_kv_file(&state_p.join("state.env"));
+    assert_eq!(
+        kv_p1.get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1"),
+        "internal CLI retry must not turn a dropped delete reply into UnauthorizedOperation"
+    );
+    let td_p2 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_p.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("AWS_MAX_ATTEMPTS", "5"),
+            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_p2.status.success(),
+        "teardown #2 must confirm absence by ID and succeed:\n{}",
+        text(&td_p2)
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv_p.join("sg_del_calls"))
+            .unwrap()
+            .trim(),
+        "2",
+        "teardown #2 should send only one HTTP delete request before confirming absence"
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv_p.join("sg_desc_max_attempts"))
+            .unwrap()
+            .trim(),
+        "5"
+    );
+    std::fs::write(&log_p, "").unwrap();
+    let td_p3 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_p.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("AWS_MAX_ATTEMPTS", "5"),
+            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_p3.status.success(), "{}", text(&td_p3));
+    assert!(std::fs::read_to_string(&log_p).unwrap().is_empty());
 }

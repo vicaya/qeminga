@@ -1337,7 +1337,10 @@ attempt_delete_sg() {
     local region="$1" sg_id="$2" state_dir="$3"
     local sg_err="" err_text=""
     sg_err="$(mktemp "$state_dir/.sg-del.err.XXXXXX")"
-    if aws ec2 delete-security-group --region "$region" --group-id "$sg_id" 2>"$sg_err"; then
+    # Disable AWS CLI internal retries so a dropped DeleteSecurityGroup reply
+    # surfaces directly to the shell state machine instead of being masked by
+    # an internal retry returning InvalidGroup.NotFound or a later rejection.
+    if AWS_MAX_ATTEMPTS=1 aws ec2 delete-security-group --region "$region" --group-id "$sg_id" 2>"$sg_err"; then
         rm -f "$sg_err"
         return 0
     fi

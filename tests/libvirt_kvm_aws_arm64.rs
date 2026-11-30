@@ -2081,6 +2081,14 @@ case "$args" in
                 echo 'An error occurred (UnauthorizedOperation) when calling the DeleteSecurityGroup operation: You are not authorized to perform this operation.' >&2
                 exit 254
             fi
+            th_delay="${FAKE_DEL_THROTTLE:-0}"
+            if [ "$dn" -le "$th_delay" ]; then
+                if [ "$cli_try" -lt "$max_attempts" ]; then
+                    continue
+                fi
+                echo 'An error occurred (RequestLimitExceeded) when calling the DeleteSecurityGroup operation: Request limit exceeded.' >&2
+                exit 254
+            fi
             if [ -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
                 echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
                 exit 254
@@ -3599,4 +3607,219 @@ esac
     );
     assert!(td_p3.status.success(), "{}", text(&td_p3));
     assert!(std::fs::read_to_string(&log_p).unwrap().is_empty());
+
+    // Subcase Q1: First DeleteSecurityGroup is throttled (RequestLimitExceeded),
+    // second succeeds. Even with AWS_MAX_ATTEMPTS=1 scoped on the CLI call, the
+    // shell must retry with backoff within one teardown invocation and clean up.
+    let srv_q1 = tmp.path().join("srv_q1");
+    let state_q1 = tmp.path().join("state_q1");
+    let log_q1 = tmp.path().join("log_q1");
+    std::fs::create_dir(&srv_q1).unwrap();
+    let launch_q1 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_q1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "720",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_q1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q1.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_q1.status.success());
+    let td_q1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_q1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_q1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q1.to_str().unwrap()),
+            ("FAKE_DEL_THROTTLE", "1"),
+            ("FAKE_SG_ID_DELAY", "2"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_q1.status.success(),
+        "throttled SG delete must retry within teardown and succeed on attempt 2:\n{}",
+        text(&td_q1)
+    );
+    assert!(srv_q1.join("sg_deleted").exists());
+    assert_eq!(
+        std::fs::read_to_string(srv_q1.join("sg_del_calls"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+    let kv_q1 = parse_kv_file(&state_q1.join("state.env"));
+    assert_eq!(
+        kv_q1.get("SG_CREATE_STATE").map(String::as_str),
+        Some("deleted")
+    );
+    assert_eq!(kv_q1.get("SG_DELETE_SUBMITTED"), None);
+
+    // Subcase Q2: Persistent throttling across all 4 bounded shell retries while ID
+    // lookups temporarily return empty must fail closed (never probe absence or mark
+    // deleted), leaving the group eligible for cleanup on a subsequent teardown.
+    let srv_q2 = tmp.path().join("srv_q2");
+    let state_q2 = tmp.path().join("state_q2");
+    let log_q2 = tmp.path().join("log_q2");
+    std::fs::create_dir(&srv_q2).unwrap();
+    let launch_q2 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_q2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "721",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_q2.status.success());
+    let td_q2_1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_q2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
+            ("FAKE_DEL_THROTTLE", "4"),
+            ("FAKE_SG_ID_DELAY", "2"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !td_q2_1.status.success(),
+        "exhausted throttle retries must fail closed:\n{}",
+        text(&td_q2_1)
+    );
+    assert!(!srv_q2.join("sg_deleted").exists());
+    assert_eq!(
+        std::fs::read_to_string(srv_q2.join("sg_del_calls"))
+            .unwrap()
+            .trim(),
+        "4"
+    );
+    let kv_q2_1 = parse_kv_file(&state_q2.join("state.env"));
+    assert_eq!(
+        kv_q2_1.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv_q2_1.get("SG_DELETE_SUBMITTED"), None);
+    let calls_q2 = std::fs::read_to_string(&log_q2).unwrap();
+    assert!(
+        !calls_q2.contains("Name=group-id,Values="),
+        "throttled delete must not run absence-by-ID reconciliation:\n{calls_q2}"
+    );
+    let td_q2_2 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_q2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_q2_2.status.success(), "{}", text(&td_q2_2));
+    assert!(srv_q2.join("sg_deleted").exists());
+
+    // Subcase Q3: Post-loop final delete after 12th-attempt instance recovery also
+    // retries explicit RequestLimitExceeded throttling and succeeds in one teardown.
+    let srv_q3 = tmp.path().join("srv_q3");
+    let state_q3 = tmp.path().join("state_q3");
+    let log_q3 = tmp.path().join("log_q3");
+    std::fs::create_dir(&srv_q3).unwrap();
+    let launch_q3 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_q3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "722",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_q3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q3.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_q3.status.success());
+    let td_q3 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_q3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_q3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_q3.to_str().unwrap()),
+            ("FAKE_INST_DELAY", "15"),
+            ("FAKE_DEL_THROTTLE", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_q3.status.success(),
+        "throttled post-loop final delete must retry and succeed:\n{}",
+        text(&td_q3)
+    );
+    assert!(srv_q3.join("instance_terminated").exists());
+    assert!(srv_q3.join("sg_deleted").exists());
+    assert_eq!(
+        std::fs::read_to_string(srv_q3.join("sg_del_calls"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
 }

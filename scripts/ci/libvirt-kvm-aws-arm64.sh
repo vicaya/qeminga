@@ -1332,7 +1332,8 @@ terminate_and_wait_instances() {
 
 # Attempt to delete an ephemeral security group once.
 # Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound),
-#          4 (definitive rejection; group not deleted), 1 (ambiguous/5xx/transport error).
+#          4 (definitive rejection; group not deleted), 5 (explicit throttle; retryable),
+#          1 (ambiguous/5xx/transport error).
 attempt_delete_sg() {
     local region="$1" sg_id="$2" state_dir="$3"
     local sg_err="" err_text=""
@@ -1353,11 +1354,15 @@ attempt_delete_sg() {
         *DependencyViolation*)
             return 2
             ;;
+        *RequestLimitExceeded* | *Throttling* | *SlowDown* | *TooManyRequests*)
+            echo "teardown: delete-security-group throttled for $sg_id: $err_text" >&2
+            return 5
+            ;;
         *InternalError* | *InternalFailure* | *ServiceUnavailable* | *Unavailable*)
             echo "teardown: error deleting security group $sg_id: $err_text" >&2
             return 1
             ;;
-        *"An error occurred ("*") when calling the DeleteSecurityGroup operation"* | *UnauthorizedOperation* | *AccessDenied* | *AuthFailure* | *InvalidClientTokenId* | *SignatureDoesNotMatch* | *ExpiredToken* | *RequestExpired* | *OptInRequired* | *Blocked* | *RequestLimitExceeded* | *Throttling* | *DryRunOperation* | *CannotDelete* | *"Unable to locate credentials"* | *"Could not connect to the endpoint URL"*)
+        *"An error occurred ("*") when calling the DeleteSecurityGroup operation"* | *UnauthorizedOperation* | *AccessDenied* | *AuthFailure* | *InvalidClientTokenId* | *SignatureDoesNotMatch* | *ExpiredToken* | *RequestExpired* | *OptInRequired* | *Blocked* | *DryRunOperation* | *CannotDelete* | *"Unable to locate credentials"* | *"Could not connect to the endpoint URL"*)
             echo "teardown: delete-security-group rejected for $sg_id: $err_text" >&2
             return 4
             ;;
@@ -1530,12 +1535,36 @@ cmd_teardown() {
         if [ "$sg_delete_submitted" = "1" ]; then
             prior_delete_submitted=1
         fi
+        attempt_delete_sg_retrying_throttles() {
+            local t_try=0 t_rc=0
+            for t_try in 1 2 3 4; do
+                if [ "$sg_delete_submitted" != "1" ]; then
+                    sg_delete_submitted="1"
+                    persist_teardown_state
+                fi
+                if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
+                    return 0
+                else
+                    t_rc=$?
+                fi
+                if [ "$t_rc" -ne 5 ]; then
+                    return "$t_rc"
+                fi
+                if [ "$prior_delete_submitted" -eq 0 ]; then
+                    sg_delete_submitted=""
+                    persist_teardown_state
+                fi
+                if [ "$t_try" -lt 4 ]; then
+                    echo "security group $sg_id delete throttled (attempt $t_try/4); retrying with backoff..." >&2
+                    [ "$reconcile_sleep" -eq 0 ] || sleep "$((reconcile_sleep * t_try))"
+                else
+                    echo "teardown: delete-security-group throttled across $t_try attempts for $sg_id" >&2
+                fi
+            done
+            return 5
+        }
         for attempt in $(seq 1 12); do
-            if [ "$sg_delete_submitted" != "1" ]; then
-                sg_delete_submitted="1"
-                persist_teardown_state
-            fi
-            if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
+            if attempt_delete_sg_retrying_throttles; then
                 sg_deleted=1
                 sg_create_state="deleted"
                 sg_delete_submitted=""
@@ -1575,7 +1604,7 @@ cmd_teardown() {
                 [ "$reconcile_sleep" -eq 0 ] || sleep "$reconcile_sleep"
                 continue
             fi
-            if [ "$del_rc" -eq 4 ]; then
+            if [ "$del_rc" -eq 4 ] || [ "$del_rc" -eq 5 ]; then
                 if [ "$prior_delete_submitted" -eq 0 ]; then
                     sg_delete_submitted=""
                     persist_teardown_state
@@ -1632,9 +1661,7 @@ cmd_teardown() {
         done
         if [ "$sg_deleted" -ne 1 ] && [ "$recovered_after_last" -eq 1 ]; then
             say "retrying security group $sg_id deletion once after late instance termination"
-            sg_delete_submitted="1"
-            persist_teardown_state
-            if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
+            if attempt_delete_sg_retrying_throttles; then
                 sg_deleted=1
                 sg_create_state="deleted"
                 sg_delete_submitted=""
@@ -1647,7 +1674,7 @@ cmd_teardown() {
                     sg_create_state="deleted"
                     sg_delete_submitted=""
                     persist_teardown_state
-                elif [ "$del_rc" -eq 2 ] || [ "$del_rc" -eq 3 ] || [ "$del_rc" -eq 4 ]; then
+                elif [ "$del_rc" -eq 2 ] || [ "$del_rc" -eq 3 ] || [ "$del_rc" -eq 4 ] || [ "$del_rc" -eq 5 ]; then
                     sg_delete_submitted=""
                     persist_teardown_state
                 fi

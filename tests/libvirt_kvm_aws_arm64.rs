@@ -1912,25 +1912,7 @@ fn aws_arm64_docs_oidc_trust_and_iam_policies_match_workflow() {
     assert!(has_action("ec2:DeleteSecurityGroup"));
 }
 
-#[test]
-fn aws_arm64_launch_and_teardown_reconcile_lost_create_responses() {
-    require_jq();
-    let tmp = private_tempdir();
-    let bin = tmp.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-
-    write_executable(
-        &bin.join("curl"),
-        "#!/usr/bin/env bash\necho '198.51.100.42'\n",
-    );
-    write_executable(&bin.join("ssh"), "#!/usr/bin/env bash\nexit 1\n");
-
-    // Stateful fake aws CLI that can drop CreateSecurityGroup or RunInstances responses
-    // AFTER recording the created resource server-side, enforcing DependencyViolation if
-    // teardown tries to delete an SG before terminating the orphaned instance.
-    write_executable(
-        &bin.join("aws"),
-        r#"#!/usr/bin/env bash
+const RECONCILE_FAKE_AWS: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf 'AWS:%s\n' "$*" >> "$FAKE_CALL_LOG"
 args="$*"
@@ -2122,1866 +2104,174 @@ case "$args" in
         exit 99
         ;;
 esac
-"#,
-    );
+"#;
 
-    // Subcase A: RunInstances accepts instance server-side then drops the CLI reply.
-    let srv_a = tmp.path().join("srv_a");
-    let state_a = tmp.path().join("state_a");
-    let log_a = tmp.path().join("log_a");
-    std::fs::create_dir(&srv_a).unwrap();
-    let launch_a = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_a.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "701",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !launch_a.status.success(),
-        "lost RunInstances reply must fail launch"
-    );
-    let kv_a = parse_kv_file(&state_a.join("state.env"));
-    assert_eq!(kv_a.get("REGION").map(String::as_str), Some("us-east-1"));
-    assert_eq!(
-        kv_a.get("SG_ID").map(String::as_str),
-        Some("sg-01111111111111111")
-    );
-    assert_eq!(
-        kv_a.get("CLIENT_TOKENS").map(String::as_str),
-        Some("qeminga-701-1-1")
-    );
+/// Isolated stateful fake-AWS fixture shared across the reconciliation and
+/// teardown-recovery scenarios below. Each test receives its own fake CLI bin,
+/// server-state directory, script state directory, and call log so tests run
+/// independently and in parallel.
+struct ReconcileFixture {
+    tmp: tempfile::TempDir,
+    bin: PathBuf,
+    server: PathBuf,
+    state: PathBuf,
+    log: PathBuf,
+}
 
-    let td_a = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_a.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_a.status.success(),
-        "teardown must reconcile and terminate orphaned instance before deleting SG:\n{}",
-        text(&td_a)
-    );
-    assert!(srv_a.join("instance_terminated").exists());
-    assert!(srv_a.join("sg_deleted").exists());
-    let calls_a = std::fs::read_to_string(&log_a).unwrap();
-    assert!(
-        calls_a.contains(
-            "ec2 terminate-instances --region us-east-1 --instance-ids i-09999999999999999"
-        ),
-        "{calls_a}"
-    );
-    assert!(
-        calls_a.contains(
-            "ec2 delete-security-group --region us-east-1 --group-id sg-01111111111111111"
-        ),
-        "{calls_a}"
-    );
+impl ReconcileFixture {
+    fn new() -> Self {
+        require_jq();
+        let tmp = private_tempdir();
+        let bin = tmp.path().join("bin");
+        let server = tmp.path().join("server");
+        let state = tmp.path().join("state");
+        let log = tmp.path().join("calls.log");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&server).unwrap();
+        std::fs::write(&log, "").unwrap();
 
-    // Subcase B: CreateSecurityGroup succeeds server-side then drops the CLI reply.
-    let srv_b = tmp.path().join("srv_b");
-    let state_b = tmp.path().join("state_b");
-    let log_b = tmp.path().join("log_b");
-    std::fs::create_dir(&srv_b).unwrap();
-    let launch_b = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_b.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "702",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !launch_b.status.success(),
-        "lost CreateSecurityGroup reply must fail launch"
-    );
-    let kv_b = parse_kv_file(&state_b.join("state.env"));
-    assert_eq!(kv_b.get("REGION").map(String::as_str), Some("us-east-1"));
-    assert_eq!(
-        kv_b.get("VPC_ID").map(String::as_str),
-        Some("vpc-0123456789abcdef0")
-    );
-    assert_eq!(
-        kv_b.get("SG_NAME").map(String::as_str),
-        Some("qeminga-kvm-arm64-702-1")
-    );
+        write_executable(
+            &bin.join("curl"),
+            "#!/usr/bin/env bash\necho '198.51.100.42'\n",
+        );
+        write_executable(&bin.join("ssh"), "#!/usr/bin/env bash\nexit 1\n");
+        write_executable(&bin.join("aws"), RECONCILE_FAKE_AWS);
 
-    let td_b = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_b.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_b.status.success(),
-        "teardown must reconcile and delete SG created before lost reply:\n{}",
-        text(&td_b)
-    );
-    assert!(srv_b.join("sg_deleted").exists());
-    let calls_b = std::fs::read_to_string(&log_b).unwrap();
-    assert!(
-        calls_b.contains("ec2 describe-security-groups"),
-        "{calls_b}"
-    );
-    assert!(
-        calls_b.contains(
-            "ec2 delete-security-group --region us-east-1 --group-id sg-02222222222222222"
-        ),
-        "{calls_b}"
-    );
+        Self {
+            tmp,
+            bin,
+            server,
+            state,
+            log,
+        }
+    }
 
-    // Subcase C: Genuine CreateSecurityGroup rejection (nothing created server-side) -> teardown exits 0 cleanly.
-    let srv_c = tmp.path().join("srv_c");
-    let state_c = tmp.path().join("state_c");
-    let log_c = tmp.path().join("log_c");
-    std::fs::create_dir(&srv_c).unwrap();
-    let launch_c = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_c.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "703",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "sg_hard_fail"),
-            ("FAKE_SERVER_DIR", srv_c.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_c.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_c.status.success());
-    let td_c = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_c.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_c.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_c.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_c.status.success(), "{}", text(&td_c));
-    let calls_c = std::fs::read_to_string(&log_c).unwrap();
-    assert!(
-        calls_c.contains("ec2 describe-security-groups"),
-        "{calls_c}"
-    );
-    assert!(!calls_c.contains("ec2 delete-security-group"), "{calls_c}");
+    fn launch(&self, run_id: &str, mode: &str) -> Output {
+        run_aws_script(
+            &[
+                "launch",
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--region",
+                "us-east-1",
+                "--instance-type",
+                "c6g.metal",
+                "--run-id",
+                run_id,
+                "--run-attempt",
+                "1",
+            ],
+            &[
+                ("FAKE_MODE", mode),
+                ("FAKE_SERVER_DIR", self.server.to_str().unwrap()),
+                ("FAKE_CALL_LOG", self.log.to_str().unwrap()),
+            ],
+            Some(&self.bin),
+        )
+    }
 
-    // Subcase D: Describe API error during reconciliation must fail teardown non-zero.
-    let srv_d = tmp.path().join("srv_d");
-    let state_d = tmp.path().join("state_d");
-    let log_d = tmp.path().join("log_d");
-    std::fs::create_dir(&srv_d).unwrap();
-    let launch_d = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_d.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "709",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_d.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_d.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_d.status.success());
-    let td_err = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_d.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_d.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_d.to_str().unwrap()),
-            ("FAKE_DESCRIBE_FAIL", "instances"),
+    fn teardown(&self, extra_env: &[(&str, &str)]) -> Output {
+        let srv = self.server.to_str().unwrap();
+        let log = self.log.to_str().unwrap();
+        let mut env = vec![
+            ("FAKE_SERVER_DIR", srv),
+            ("FAKE_CALL_LOG", log),
             ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
             ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_err.status.success(),
-        "teardown must fail non-zero when instance reconciliation describe fails"
-    );
+        ];
+        env.extend_from_slice(extra_env);
+        run_aws_script(
+            &[
+                "teardown",
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--region",
+                "us-east-1",
+            ],
+            &env,
+            Some(&self.bin),
+        )
+    }
 
-    // Subcase E: Eventual consistency on lost CreateSecurityGroup reply — first
-    // describe-security-groups returns empty ("None"), second returns sg-02222222222222222.
-    let srv_e = tmp.path().join("srv_e");
-    let state_e = tmp.path().join("state_e");
-    let log_e = tmp.path().join("log_e");
-    std::fs::create_dir(&srv_e).unwrap();
-    let launch_e = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_e.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "704",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_e.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_e.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_e.status.success());
-    let td_e = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_e.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_e.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_e.to_str().unwrap()),
-            ("FAKE_SG_DELAY", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_e.status.success(),
-        "teardown must retry SG discovery after initial empty describe:\n{}",
-        text(&td_e)
-    );
-    assert!(
-        srv_e.join("sg_deleted").exists(),
-        "delayed SG must be discovered and deleted in a single teardown"
-    );
-    assert_eq!(
-        std::fs::read_to_string(srv_e.join("sg_desc_calls"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
+    fn teardown_with_extra_bin(&self, extra_bin: &Path, extra_env: &[(&str, &str)]) -> Output {
+        let path = format!(
+            "{}:{}:{}",
+            extra_bin.display(),
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new("bash");
+        cmd.arg(aws_script())
+            .args([
+                "teardown",
+                "--state-dir",
+                self.state.to_str().unwrap(),
+                "--region",
+                "us-east-1",
+            ])
+            .env("PATH", path)
+            .env("FAKE_SERVER_DIR", &self.server)
+            .env("FAKE_CALL_LOG", &self.log)
+            .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
+            .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run teardown with extra bin dir")
+    }
 
-    // Subcase F: Eventual consistency on lost RunInstances reply — first describe-instances
-    // returns empty, second returns i-09999999999999999.
-    let srv_f = tmp.path().join("srv_f");
-    let state_f = tmp.path().join("state_f");
-    let log_f = tmp.path().join("log_f");
-    std::fs::create_dir(&srv_f).unwrap();
-    let launch_f = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_f.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "705",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_f.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_f.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_f.status.success());
-    let td_f = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_f.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_f.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_f.to_str().unwrap()),
-            ("FAKE_INST_DELAY", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_f.status.success(),
-        "teardown must retry instance discovery after initial empty describe:\n{}",
-        text(&td_f)
-    );
-    assert!(srv_f.join("instance_terminated").exists());
-    assert!(srv_f.join("sg_deleted").exists());
-    assert_eq!(
-        std::fs::read_to_string(srv_f.join("inst_desc_calls"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
-
-    // Subcase G: Extreme propagation lag — instance stays hidden for all 4 initial
-    // describe-instances attempts, then becomes visible once delete-security-group hits
-    // DependencyViolation; teardown must refresh instance discovery, terminate it, and delete SG.
-    let srv_g = tmp.path().join("srv_g");
-    let state_g = tmp.path().join("state_g");
-    let log_g = tmp.path().join("log_g");
-    std::fs::create_dir(&srv_g).unwrap();
-    let launch_g = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_g.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "706",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_g.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_g.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_g.status.success());
-    let td_g = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_g.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_g.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_g.to_str().unwrap()),
-            ("FAKE_INST_DELAY", "4"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_g.status.success(),
-        "teardown must re-discover and terminate attached instance on DependencyViolation:\n{}",
-        text(&td_g)
-    );
-    assert!(srv_g.join("instance_terminated").exists());
-    assert!(srv_g.join("sg_deleted").exists());
-    let inst_calls: u32 = std::fs::read_to_string(srv_g.join("inst_desc_calls"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(
-        inst_calls >= 5,
-        "expected refresh describe-instances after initial 4 attempts on DependencyViolation, got {inst_calls}"
-    );
-
-    // Subcase H: Ambiguous CreateSecurityGroup where lookup exhausts all 4 attempts
-    // (FAKE_SG_DELAY=4) MUST fail closed (non-zero) and report the region + group name
-    // so an operator knows cleanup is incomplete (unlike definitive rejection in Subcase C).
-    let srv_h = tmp.path().join("srv_h");
-    let state_h = tmp.path().join("state_h");
-    let log_h = tmp.path().join("log_h");
-    std::fs::create_dir(&srv_h).unwrap();
-    let launch_h = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_h.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "707",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_h.status.success());
-    let td_h1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_h.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
-            ("FAKE_SG_DELAY", "4"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    let td_h1_out = text(&td_h1);
-    assert!(
-        !td_h1.status.success(),
-        "exhausting SG discovery after an unconfirmed CreateSecurityGroup must fail non-zero:\n{td_h1_out}"
-    );
-    assert!(
-        td_h1_out.contains("us-east-1") && td_h1_out.contains("qeminga-kvm-arm64-707-1"),
-        "incomplete SG cleanup diagnostic must include region and group name:\n{td_h1_out}"
-    );
-    assert!(!srv_h.join("sg_deleted").exists());
-    // A second teardown once propagated discovers and deletes the group cleanly.
-    let td_h2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_h.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
-            ("FAKE_SG_DELAY", "4"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_h2.status.success(), "{}", text(&td_h2));
-    assert!(srv_h.join("sg_deleted").exists());
-
-    // Subcase I: Instance becomes visible on the 12th DependencyViolation attempt
-    // (4 initial + 11 failed refreshes + 12th refresh = 16th describe-instances call).
-    // Teardown must terminate the instance AND run one final delete-security-group attempt
-    // so the group is deleted in the same invocation.
-    let srv_i = tmp.path().join("srv_i");
-    let state_i = tmp.path().join("state_i");
-    let log_i = tmp.path().join("log_i");
-    std::fs::create_dir(&srv_i).unwrap();
-    let launch_i = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_i.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "708",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_i.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_i.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_i.status.success());
-    let td_i = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_i.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_i.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_i.to_str().unwrap()),
-            ("FAKE_INST_DELAY", "15"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_i.status.success(),
-        "teardown must perform one final SG delete after 12th-attempt instance recovery:\n{}",
-        text(&td_i)
-    );
-    assert!(srv_i.join("instance_terminated").exists());
-    assert!(srv_i.join("sg_deleted").exists());
-
-    // Subcase J: Freshly created SG returns temporary InvalidGroup.NotFound on ingress
-    // and on the first delete-security-group call; teardown must retry and confirm deletion.
-    let srv_j = tmp.path().join("srv_j");
-    let state_j = tmp.path().join("state_j");
-    let log_j = tmp.path().join("log_j");
-    std::fs::create_dir(&srv_j).unwrap();
-    let launch_j = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_j.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "710",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "fresh_sg_not_found"),
-            ("FAKE_SERVER_DIR", srv_j.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_j.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_j.status.success());
-    let td_j = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_j.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_j.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_j.to_str().unwrap()),
-            ("FAKE_DEL_NOT_FOUND", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_j.status.success(),
-        "teardown must retry temporary InvalidGroup.NotFound on a freshly created SG:\n{}",
-        text(&td_j)
-    );
-    assert!(
-        srv_j.join("sg_deleted").exists(),
-        "fresh SG must actually be deleted after retrying temporary InvalidGroup.NotFound"
-    );
-    assert_eq!(
-        std::fs::read_to_string(srv_j.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
-
-    // Subcase K: Freshly created SG returns InvalidGroup.NotFound across all 4 delete
-    // attempts (still propagating); teardown MUST report uncertainty (non-zero) rather
-    // than silently succeeding while the group still exists, and a later retry deletes it.
-    let srv_k = tmp.path().join("srv_k");
-    let state_k = tmp.path().join("state_k");
-    let log_k = tmp.path().join("log_k");
-    std::fs::create_dir(&srv_k).unwrap();
-    let launch_k = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_k.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "711",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "fresh_sg_not_found"),
-            ("FAKE_SERVER_DIR", srv_k.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_k.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_k.status.success());
-    let td_k1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_k.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_k.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_k.to_str().unwrap()),
-            ("FAKE_DEL_NOT_FOUND", "4"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_k1.status.success(),
-        "persistent InvalidGroup.NotFound on an acknowledged SG must fail closed:\n{}",
-        text(&td_k1)
-    );
-    assert!(!srv_k.join("sg_deleted").exists());
-    let td_k2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_k.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_k.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_k.to_str().unwrap()),
-            ("FAKE_DEL_NOT_FOUND", "4"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_k2.status.success(), "{}", text(&td_k2));
-    assert!(srv_k.join("sg_deleted").exists());
-
-    // Subcase L: Persistent per-resource cleanup across retries — lost RunInstances reply,
-    // first teardown terminates instance (persisting RUN_STATE=terminated) then SG delete
-    // fails once; second teardown deletes SG and exits 0; third replay exits 0 with no new calls.
-    let srv_l = tmp.path().join("srv_l");
-    let state_l = tmp.path().join("state_l");
-    let log_l = tmp.path().join("log_l");
-    std::fs::create_dir(&srv_l).unwrap();
-    let launch_l = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_l.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "712",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_l.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_l.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_l.status.success());
-    let td_l1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_l.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_l.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_l.to_str().unwrap()),
-            ("FAKE_DEL_FAIL_ONCE", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_l1.status.success(),
-        "first teardown must fail when delete-security-group returns InternalError"
-    );
-    assert!(srv_l.join("instance_terminated").exists());
-    assert!(!srv_l.join("sg_deleted").exists());
-    let kv_l1 = parse_kv_file(&state_l.join("state.env"));
-    assert_eq!(
-        kv_l1.get("RUN_STATE").map(String::as_str),
-        Some("terminated")
-    );
-
-    let td_l2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_l.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_l.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_l.to_str().unwrap()),
-            ("FAKE_DEL_FAIL_ONCE", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_l2.status.success(),
-        "retry teardown must delete remaining SG and succeed without flagging already-terminated instance:\n{}",
-        text(&td_l2)
-    );
-    assert!(srv_l.join("sg_deleted").exists());
-    let kv_l2 = parse_kv_file(&state_l.join("state.env"));
-    assert_eq!(
-        kv_l2.get("SG_CREATE_STATE").map(String::as_str),
-        Some("deleted")
-    );
-
-    // Replay after full cleanup (both lost-run state_l and lost-sg state_b) must succeed cleanly
-    // with zero additional AWS API calls.
-    std::fs::write(&log_l, "").unwrap();
-    let td_l3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_l.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_l.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_l.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_l3.status.success(), "{}", text(&td_l3));
-    assert!(
-        std::fs::read_to_string(&log_l).unwrap().is_empty(),
-        "idempotent replay after retired cleanup should make no AWS calls"
-    );
-
-    // Subcase M: Replay teardown on state_b (after lost CreateSecurityGroup was recovered & deleted)
-    // must also succeed cleanly with zero AWS calls instead of re-probing and failing.
-    std::fs::write(&log_b, "").unwrap();
-    let td_b2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_b.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_b2.status.success(),
-        "replay after recovered SG deletion must exit 0:\n{}",
-        text(&td_b2)
-    );
-    assert!(std::fs::read_to_string(&log_b).unwrap().is_empty());
-
-    // Subcase N: Lost DeleteSecurityGroup acknowledgement for a previously observed group.
-    // First delete commits server-side and drops the reply (with describe temporarily
-    // unreachable so teardown #1 fails). Teardown #2 sees InvalidGroup.NotFound on the
-    // observed+submitted group, confirms absence by ID via describe-security-groups,
-    // retires SG_CREATE_STATE=deleted, and exits 0; teardown #3 replays with zero AWS calls.
-    let srv_n = tmp.path().join("srv_n");
-    let state_n = tmp.path().join("state_n");
-    let log_n = tmp.path().join("log_n");
-    std::fs::create_dir(&srv_n).unwrap();
-    let launch_n = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_n.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "713",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_n.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_n.status.success());
-    let td_n1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_n1.status.success(),
-        "teardown #1 must fail when delete reply is lost and immediate describe fails"
-    );
-    assert!(srv_n.join("sg_deleted").exists());
-    let kv_n1 = parse_kv_file(&state_n.join("state.env"));
-    assert_eq!(kv_n1.get("SG_OBSERVED").map(String::as_str), Some("1"));
-    assert_eq!(
-        kv_n1.get("SG_DELETE_SUBMITTED").map(String::as_str),
-        Some("1")
-    );
-
-    let td_n2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_n2.status.success(),
-        "teardown #2 must confirm absence by ID after lost delete reply on observed group:\n{}",
-        text(&td_n2)
-    );
-    let calls_n = std::fs::read_to_string(&log_n).unwrap();
-    assert!(
-        calls_n.contains("Name=group-id,Values=sg-02222222222222222"),
-        "expected absence confirmation by group-id:\n{calls_n}"
-    );
-    let kv_n2 = parse_kv_file(&state_n.join("state.env"));
-    assert_eq!(
-        kv_n2.get("SG_CREATE_STATE").map(String::as_str),
-        Some("deleted")
-    );
-
-    std::fs::write(&log_n, "").unwrap();
-    let td_n3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_n3.status.success(), "{}", text(&td_n3));
-    assert!(std::fs::read_to_string(&log_n).unwrap().is_empty());
-
-    // Subcase N2: Same lost delete reply when describe IS reachable during teardown #1 —
-    // teardown #1 immediately reconciles absence by ID and exits 0 in one invocation.
-    let srv_n2 = tmp.path().join("srv_n2");
-    let state_n2 = tmp.path().join("state_n2");
-    let log_n2 = tmp.path().join("log_n2");
-    std::fs::create_dir(&srv_n2).unwrap();
-    let launch_n2 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_n2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "714",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_n2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n2.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_n2.status.success());
-    let td_n2_single = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n2.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_n2_single.status.success(),
-        "teardown should reconcile lost delete reply in one invocation when describe confirms absence:\n{}",
-        text(&td_n2_single)
-    );
-    assert!(srv_n2.join("sg_deleted").exists());
-
-    // Subcase N3: A group observed via authorize-security-group-ingress during launch
-    // (SG_OBSERVED=1 persisted by cmd_launch, unlike Subcase K where ingress failed)
-    // also reconciles a lost DeleteSecurityGroup reply across teardown retries.
-    let kv_k = parse_kv_file(&state_k.join("state.env"));
-    assert_eq!(
-        kv_k.get("SG_OBSERVED"),
-        None,
-        "fresh SG whose ingress authorization failed must never be marked SG_OBSERVED"
-    );
-    let srv_n3 = tmp.path().join("srv_n3");
-    let state_n3 = tmp.path().join("state_n3");
-    let log_n3 = tmp.path().join("log_n3");
-    std::fs::create_dir(&srv_n3).unwrap();
-    let launch_n3 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_n3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "715",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_n3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n3.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_n3.status.success());
-    let kv_n3_launch = parse_kv_file(&state_n3.join("state.env"));
-    assert_eq!(
-        kv_n3_launch.get("SG_OBSERVED").map(String::as_str),
-        Some("1")
-    );
-    let td_n3_1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n3.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_n3_1.status.success());
-    let td_n3_2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_n3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_n3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_n3.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_n3_2.status.success(),
-        "teardown #2 must reconcile lost delete reply for launch-observed SG:\n{}",
-        text(&td_n3_2)
-    );
-    let kv_n3_done = parse_kv_file(&state_n3.join("state.env"));
-    assert_eq!(
-        kv_n3_done.get("SG_CREATE_STATE").map(String::as_str),
-        Some("deleted")
-    );
-
-    // Subcase O1: Explicitly denied DeleteSecurityGroup (UnauthorizedOperation) on an
-    // observed group while ID lookups temporarily return empty during EC2 propagation.
-    // Teardown MUST NOT probe absence or mark SG_CREATE_STATE=deleted; once permissions
-    // are restored, a retry teardown must delete the group.
-    let srv_o1 = tmp.path().join("srv_o1");
-    let state_o1 = tmp.path().join("state_o1");
-    let log_o1 = tmp.path().join("log_o1");
-    std::fs::create_dir(&srv_o1).unwrap();
-    let launch_o1 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_o1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "716",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_o1.status.success());
-    let td_o1_denied = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
-            ("FAKE_DEL_DENIED", "1"),
-            ("FAKE_SG_ID_DELAY", "2"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_o1_denied.status.success(),
-        "explicitly denied delete must fail closed even if ID lookups return empty:\n{}",
-        text(&td_o1_denied)
-    );
-    assert!(!srv_o1.join("sg_deleted").exists());
-    let kv_o1_denied = parse_kv_file(&state_o1.join("state.env"));
-    assert_eq!(
-        kv_o1_denied.get("SG_CREATE_STATE").map(String::as_str),
-        Some("created")
-    );
-    assert_eq!(kv_o1_denied.get("SG_DELETE_SUBMITTED"), None);
-    let calls_o1 = std::fs::read_to_string(&log_o1).unwrap();
-    assert!(
-        !calls_o1.contains("Name=group-id,Values="),
-        "definitive delete rejection must not run absence-by-ID reconciliation:\n{calls_o1}"
-    );
-    let td_o1_retry = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_o1_retry.status.success(),
-        "retry after delete permission restored must delete SG:\n{}",
-        text(&td_o1_retry)
-    );
-    assert!(srv_o1.join("sg_deleted").exists());
-
-    // Subcase O2: Same definitive UnauthorizedOperation on the post-loop final delete
-    // after late instance recovery on the 12th DependencyViolation attempt.
-    let srv_o2 = tmp.path().join("srv_o2");
-    let state_o2 = tmp.path().join("state_o2");
-    let log_o2 = tmp.path().join("log_o2");
-    std::fs::create_dir(&srv_o2).unwrap();
-    let launch_o2 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_o2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "717",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_o2.status.success());
-    let td_o2_denied = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
-            ("FAKE_INST_DELAY", "15"),
-            ("FAKE_DEL_DENIED", "1"),
-            ("FAKE_SG_ID_DELAY", "2"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_o2_denied.status.success(),
-        "post-loop denied delete must fail closed even if ID lookups return empty:\n{}",
-        text(&td_o2_denied)
-    );
-    assert!(srv_o2.join("instance_terminated").exists());
-    assert!(!srv_o2.join("sg_deleted").exists());
-    let kv_o2_denied = parse_kv_file(&state_o2.join("state.env"));
-    assert_eq!(
-        kv_o2_denied.get("SG_CREATE_STATE").map(String::as_str),
-        Some("created")
-    );
-    assert_eq!(kv_o2_denied.get("SG_DELETE_SUBMITTED"), None);
-    let td_o2_retry = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_o2_retry.status.success(),
-        "retry after post-loop denied delete must delete SG:\n{}",
-        text(&td_o2_retry)
-    );
-    assert!(srv_o2.join("sg_deleted").exists());
-
-    // Subcase O3: Prior unconfirmed delete already persisted SG_DELETE_SUBMITTED=1,
-    // then teardown #2 is rejected with UnauthorizedOperation (e.g., temporary cred error).
-    // Teardown #2 must fail closed AND keep SG_DELETE_SUBMITTED=1 so teardown #3 still
-    // reconciles the earlier lost-reply delete once permissions are restored.
-    let srv_o3 = tmp.path().join("srv_o3");
-    let state_o3 = tmp.path().join("state_o3");
-    let log_o3 = tmp.path().join("log_o3");
-    std::fs::create_dir(&srv_o3).unwrap();
-    let launch_o3 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_o3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "718",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_o3.status.success());
-    let td_o3_1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_o3_1.status.success());
-    let td_o3_2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
-            ("FAKE_DEL_DENIED", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_o3_2.status.success());
-    let kv_o3_2 = parse_kv_file(&state_o3.join("state.env"));
-    assert_eq!(
-        kv_o3_2.get("SG_DELETE_SUBMITTED").map(String::as_str),
-        Some("1")
-    );
-    let td_o3_3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_o3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_o3_3.status.success(),
-        "teardown #3 must still reconcile earlier lost-reply delete after transient denial:\n{}",
-        text(&td_o3_3)
-    );
-
-    // Subcase P: Below-CLI HTTP attempt budget. Even when the caller inherits
-    // AWS_MAX_ATTEMPTS=5, delete-security-group must scope AWS_MAX_ATTEMPTS=1 so a
-    // dropped reply returns the transport error directly to the shell instead of retrying
-    // internally into InvalidGroup.NotFound or UnauthorizedOperation, while keeping
-    // describe-security-groups at the inherited retry budget.
-    let srv_p = tmp.path().join("srv_p");
-    let state_p = tmp.path().join("state_p");
-    let log_p = tmp.path().join("log_p");
-    std::fs::create_dir(&srv_p).unwrap();
-    let launch_p = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_p.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "719",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_p.status.success());
-    let td_p1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_p.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("AWS_MAX_ATTEMPTS", "5"),
-            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("FAKE_DEL_RETRY_DENIED", "1"),
-            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_p1.status.success());
-    assert_eq!(
-        std::fs::read_to_string(srv_p.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "1",
-        "delete-security-group must issue strictly one HTTP attempt per CLI call"
-    );
-    assert_eq!(
-        std::fs::read_to_string(srv_p.join("sg_desc_max_attempts"))
-            .unwrap()
-            .trim(),
-        "5",
-        "AWS_MAX_ATTEMPTS=1 must remain scoped to delete-security-group"
-    );
-    let kv_p1 = parse_kv_file(&state_p.join("state.env"));
-    assert_eq!(
-        kv_p1.get("SG_DELETE_SUBMITTED").map(String::as_str),
-        Some("1"),
-        "internal CLI retry must not turn a dropped delete reply into UnauthorizedOperation"
-    );
-    let td_p2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_p.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("AWS_MAX_ATTEMPTS", "5"),
-            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_p2.status.success(),
-        "teardown #2 must confirm absence by ID and succeed:\n{}",
-        text(&td_p2)
-    );
-    assert_eq!(
-        std::fs::read_to_string(srv_p.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "2",
-        "teardown #2 should send only one HTTP delete request before confirming absence"
-    );
-    assert_eq!(
-        std::fs::read_to_string(srv_p.join("sg_desc_max_attempts"))
-            .unwrap()
-            .trim(),
-        "5"
-    );
-    std::fs::write(&log_p, "").unwrap();
-    let td_p3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_p.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("AWS_MAX_ATTEMPTS", "5"),
-            ("FAKE_SERVER_DIR", srv_p.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_p.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_p3.status.success(), "{}", text(&td_p3));
-    assert!(std::fs::read_to_string(&log_p).unwrap().is_empty());
-
-    // Subcase Q1: First DeleteSecurityGroup is throttled (RequestLimitExceeded),
-    // second succeeds. Even with AWS_MAX_ATTEMPTS=1 scoped on the CLI call, the
-    // shell must retry with backoff within one teardown invocation and clean up.
-    let srv_q1 = tmp.path().join("srv_q1");
-    let state_q1 = tmp.path().join("state_q1");
-    let log_q1 = tmp.path().join("log_q1");
-    std::fs::create_dir(&srv_q1).unwrap();
-    let launch_q1 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_q1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "720",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_q1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q1.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_q1.status.success());
-    let td_q1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_q1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_q1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q1.to_str().unwrap()),
-            ("FAKE_DEL_THROTTLE", "1"),
-            ("FAKE_SG_ID_DELAY", "2"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_q1.status.success(),
-        "throttled SG delete must retry within teardown and succeed on attempt 2:\n{}",
-        text(&td_q1)
-    );
-    assert!(srv_q1.join("sg_deleted").exists());
-    assert_eq!(
-        std::fs::read_to_string(srv_q1.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
-    let kv_q1 = parse_kv_file(&state_q1.join("state.env"));
-    assert_eq!(
-        kv_q1.get("SG_CREATE_STATE").map(String::as_str),
-        Some("deleted")
-    );
-    assert_eq!(kv_q1.get("SG_DELETE_SUBMITTED"), None);
-
-    // Subcase Q2: Persistent throttling across all 4 bounded shell retries while ID
-    // lookups temporarily return empty must fail closed (never probe absence or mark
-    // deleted), leaving the group eligible for cleanup on a subsequent teardown.
-    let srv_q2 = tmp.path().join("srv_q2");
-    let state_q2 = tmp.path().join("state_q2");
-    let log_q2 = tmp.path().join("log_q2");
-    std::fs::create_dir(&srv_q2).unwrap();
-    let launch_q2 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_q2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "721",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_q2.status.success());
-    let td_q2_1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_q2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
-            ("FAKE_DEL_THROTTLE", "4"),
-            ("FAKE_SG_ID_DELAY", "2"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        !td_q2_1.status.success(),
-        "exhausted throttle retries must fail closed:\n{}",
-        text(&td_q2_1)
-    );
-    assert!(!srv_q2.join("sg_deleted").exists());
-    assert_eq!(
-        std::fs::read_to_string(srv_q2.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "4"
-    );
-    let kv_q2_1 = parse_kv_file(&state_q2.join("state.env"));
-    assert_eq!(
-        kv_q2_1.get("SG_CREATE_STATE").map(String::as_str),
-        Some("created")
-    );
-    assert_eq!(kv_q2_1.get("SG_DELETE_SUBMITTED"), None);
-    let calls_q2 = std::fs::read_to_string(&log_q2).unwrap();
-    assert!(
-        !calls_q2.contains("Name=group-id,Values="),
-        "throttled delete must not run absence-by-ID reconciliation:\n{calls_q2}"
-    );
-    let td_q2_2 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_q2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_q2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q2.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_q2_2.status.success(), "{}", text(&td_q2_2));
-    assert!(srv_q2.join("sg_deleted").exists());
-
-    // Subcase Q3: Post-loop final delete after 12th-attempt instance recovery also
-    // retries explicit RequestLimitExceeded throttling and succeeds in one teardown.
-    let srv_q3 = tmp.path().join("srv_q3");
-    let state_q3 = tmp.path().join("state_q3");
-    let log_q3 = tmp.path().join("log_q3");
-    std::fs::create_dir(&srv_q3).unwrap();
-    let launch_q3 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_q3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "722",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_q3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q3.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_q3.status.success());
-    let td_q3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_q3.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_q3.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_q3.to_str().unwrap()),
-            ("FAKE_INST_DELAY", "15"),
-            ("FAKE_DEL_THROTTLE", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_q3.status.success(),
-        "throttled post-loop final delete must retry and succeed:\n{}",
-        text(&td_q3)
-    );
-    assert!(srv_q3.join("instance_terminated").exists());
-    assert!(srv_q3.join("sg_deleted").exists());
-    assert_eq!(
-        std::fs::read_to_string(srv_q3.join("sg_del_calls"))
-            .unwrap()
-            .trim(),
-        "2"
-    );
-
-    // Subcase R: State-file write failure inside attempt_delete_sg_retrying_throttles
-    // (invoked in an `if` condition where bash disables `errexit`). Limit file size to
-    // 24 bytes with SIGXFSZ ignored so the first line (`REGION=us-east-1`) succeeds and
-    // subsequent lines fail with EFBIG. The original state.env bytes must survive intact,
-    // no temporary file may remain, no EC2 delete may be sent, and lifting the limit must
-    // allow the next teardown to delete the group.
-    let srv_r = tmp.path().join("srv_r");
-    let state_r = tmp.path().join("state_r");
-    let log_r = tmp.path().join("log_r");
-    std::fs::create_dir(&srv_r).unwrap();
-    let launch_r = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_r.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "723",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_r.status.success());
-    let td_r_prep = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_r.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
-            ("FAKE_DEL_DENIED", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_r_prep.status.success());
-    assert!(srv_r.join("instance_terminated").exists());
-    assert!(!srv_r.join("sg_deleted").exists());
-
-    let orig_state_bytes = std::fs::read(state_r.join("state.env")).unwrap();
-    std::fs::write(&log_r, "").unwrap();
-    let _ = std::fs::remove_file(srv_r.join("sg_del_calls"));
-
-    let path_with_fake = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let td_r_limited = Command::new("python3")
-        .args([
-            "-c",
+    fn teardown_with_fsize_limit(&self, limit_bytes: u64, extra_env: &[(&str, &str)]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let wrapper = format!(
             "import os, resource, signal, sys; \
              signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
-             resource.setrlimit(resource.RLIMIT_FSIZE, (24, 24)); \
-             os.execvp(sys.argv[1], sys.argv[1:])",
+             resource.setrlimit(resource.RLIMIT_FSIZE, ({limit_bytes}, {limit_bytes})); \
+             os.execvp(sys.argv[1], sys.argv[1:])"
+        );
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            &wrapper,
             "bash",
             aws_script().to_str().unwrap(),
             "teardown",
             "--state-dir",
-            state_r.to_str().unwrap(),
+            self.state.to_str().unwrap(),
             "--region",
             "us-east-1",
         ])
-        .env("PATH", &path_with_fake)
-        .env("FAKE_SERVER_DIR", srv_r.to_str().unwrap())
-        .env("FAKE_CALL_LOG", log_r.to_str().unwrap())
-        .env("FAKE_DEL_DENIED", "1")
+        .env("PATH", path)
+        .env("FAKE_SERVER_DIR", &self.server)
+        .env("FAKE_CALL_LOG", &self.log)
         .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
-        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
-        .output()
-        .expect("spawn python3 RLIMIT_FSIZE wrapper");
-    assert!(
-        !td_r_limited.status.success(),
-        "teardown must fail when state.env persistence fails:\n{}",
-        text(&td_r_limited)
-    );
-    assert_eq!(
-        std::fs::read(state_r.join("state.env")).unwrap(),
-        orig_state_bytes,
-        "partial state.env write must preserve the previous complete state.env byte-for-byte"
-    );
-    assert!(
-        std::fs::read_to_string(&log_r).unwrap().is_empty(),
-        "failed state persistence must abort before calling EC2:\n{}",
-        std::fs::read_to_string(&log_r).unwrap()
-    );
-    assert!(
-        !srv_r.join("sg_del_calls").exists(),
-        "no delete-security-group call may be sent after state persistence failure"
-    );
-    for entry in std::fs::read_dir(&state_r).unwrap() {
-        let name = entry.unwrap().file_name();
-        let name_str = name.to_string_lossy();
-        assert!(
-            !name_str.starts_with(".state.env.") && !name_str.starts_with(".sg-del.err."),
-            "temporary file should be cleaned up on write failure: {name:?}"
-        );
+        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn python3 RLIMIT_FSIZE wrapper")
     }
 
-    let td_r_recover = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_r.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(
-        td_r_recover.status.success(),
-        "after lifting write limit and denial, teardown must still delete the SG:\n{}",
-        text(&td_r_recover)
-    );
-    assert!(srv_r.join("sg_deleted").exists());
-
-    // Subcase S: Targeted failure creating the temporary stderr file (`.sg-del.err.*`).
-    // Preparing the stderr file BEFORE persisting SG_DELETE_SUBMITTED=1 ensures:
-    //   S1: A failed mktemp sends zero EC2 requests and introduces no SG_DELETE_SUBMITTED
-    //       marker, so a later teardown hitting transient InvalidGroup.NotFound + empty ID
-    //       lookups still fails closed instead of falsely marking the group deleted.
-    //   S2: When a genuinely uncertain earlier delete already persisted SG_DELETE_SUBMITTED=1,
-    //       a subsequent mktemp failure fails closed while preserving SG_DELETE_SUBMITTED=1.
-    let bin_fail_err_mktemp = tmp.path().join("bin_fail_err_mktemp");
-    std::fs::create_dir(&bin_fail_err_mktemp).unwrap();
-    let real_mktemp = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "command -v mktemp"])
-            .output()
-            .expect("locate mktemp")
-            .stdout,
-    )
-    .unwrap();
-    let real_mktemp = real_mktemp.trim();
-    assert!(!real_mktemp.is_empty());
-    write_executable(
-        &bin_fail_err_mktemp.join("mktemp"),
-        &format!(
-            r#"#!/usr/bin/env bash
+    fn install_failing_sg_err_mktemp(&self) -> PathBuf {
+        let extra_bin = self.tmp.path().join("bin_fail_err_mktemp");
+        std::fs::create_dir(&extra_bin).unwrap();
+        let real_mktemp = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v mktemp"])
+                .output()
+                .expect("locate mktemp")
+                .stdout,
+        )
+        .unwrap();
+        let real_mktemp = real_mktemp.trim();
+        assert!(!real_mktemp.is_empty());
+        write_executable(
+            &extra_bin.join("mktemp"),
+            &format!(
+                r#"#!/usr/bin/env bash
 for arg in "$@"; do
     case "$arg" in
         *.sg-del.err.*)
@@ -3992,230 +2282,798 @@ for arg in "$@"; do
 done
 exec '{real_mktemp}' "$@"
 "#
-        ),
-    );
-    let path_fail_mktemp = format!(
-        "{}:{}:{}",
-        bin_fail_err_mktemp.display(),
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+            ),
+        );
+        extra_bin
+    }
 
-    // S1: No prior delete submission -> mktemp failure must introduce no SG_DELETE_SUBMITTED.
-    let srv_s1 = tmp.path().join("srv_s1");
-    let state_s1 = tmp.path().join("state_s1");
-    let log_s1 = tmp.path().join("log_s1");
-    std::fs::create_dir(&srv_s1).unwrap();
-    let launch_s1 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_s1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "724",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_run_reply"),
-            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_s1.status.success());
-    let td_s1_prep = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_s1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
-            ("FAKE_DEL_DENIED", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_s1_prep.status.success());
-    let orig_s1_bytes = std::fs::read(state_s1.join("state.env")).unwrap();
-    std::fs::write(&log_s1, "").unwrap();
-    let _ = std::fs::remove_file(srv_s1.join("sg_del_calls"));
+    fn state_kv(&self) -> std::collections::BTreeMap<String, String> {
+        parse_kv_file(&self.state.join("state.env"))
+    }
 
-    let td_s1_mktemp_fail = Command::new("bash")
-        .arg(aws_script())
-        .args([
-            "teardown",
-            "--state-dir",
-            state_s1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ])
-        .env("PATH", &path_fail_mktemp)
-        .env("FAKE_SERVER_DIR", srv_s1.to_str().unwrap())
-        .env("FAKE_CALL_LOG", log_s1.to_str().unwrap())
-        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
-        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
-        .output()
-        .expect("run teardown with failing .sg-del.err.* mktemp");
+    fn state_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.state.join("state.env")).unwrap()
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn clear_calls(&self) {
+        std::fs::write(&self.log, "").unwrap();
+    }
+
+    fn server_flag(&self, name: &str) -> bool {
+        self.server.join(name).exists()
+    }
+
+    fn server_count(&self, name: &str) -> String {
+        std::fs::read_to_string(self.server.join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn remove_server_file(&self, name: &str) {
+        let _ = std::fs::remove_file(self.server.join(name));
+    }
+}
+
+#[test]
+fn aws_arm64_reconcile_lost_run_instances_reply() {
+    // RunInstances accepts the instance server-side then drops the CLI reply;
+    // teardown must reconcile and terminate the orphaned instance before deleting the SG.
+    let fx = ReconcileFixture::new();
+    let launch = fx.launch("701", "lost_run_reply");
     assert!(
-        !td_s1_mktemp_fail.status.success(),
-        "teardown must fail when stderr temp file creation fails:\n{}",
-        text(&td_s1_mktemp_fail)
+        !launch.status.success(),
+        "lost RunInstances reply must fail launch"
     );
-    assert!(
-        std::fs::read_to_string(&log_s1).unwrap().is_empty(),
-        "failed mktemp must send zero EC2 requests:\n{}",
-        std::fs::read_to_string(&log_s1).unwrap()
-    );
-    assert!(!srv_s1.join("sg_del_calls").exists());
-    let kv_s1_after = parse_kv_file(&state_s1.join("state.env"));
+    let kv = fx.state_kv();
+    assert_eq!(kv.get("REGION").map(String::as_str), Some("us-east-1"));
     assert_eq!(
-        kv_s1_after.get("SG_DELETE_SUBMITTED"),
+        kv.get("SG_ID").map(String::as_str),
+        Some("sg-01111111111111111")
+    );
+    assert_eq!(
+        kv.get("CLIENT_TOKENS").map(String::as_str),
+        Some("qeminga-701-1-1")
+    );
+
+    let td = fx.teardown(&[]);
+    assert!(
+        td.status.success(),
+        "teardown must reconcile and terminate orphaned instance before deleting SG:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(fx.server_flag("sg_deleted"));
+    let calls = fx.calls();
+    assert!(
+        calls.contains(
+            "ec2 terminate-instances --region us-east-1 --instance-ids i-09999999999999999"
+        ),
+        "{calls}"
+    );
+    assert!(
+        calls.contains(
+            "ec2 delete-security-group --region us-east-1 --group-id sg-01111111111111111"
+        ),
+        "{calls}"
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_lost_create_sg_reply_and_idempotent_replay() {
+    // CreateSecurityGroup succeeds server-side then drops the CLI reply; teardown
+    // reconciles and deletes the group, and a subsequent replay makes zero AWS calls.
+    let fx = ReconcileFixture::new();
+    let launch = fx.launch("702", "lost_sg_reply");
+    assert!(
+        !launch.status.success(),
+        "lost CreateSecurityGroup reply must fail launch"
+    );
+    let kv = fx.state_kv();
+    assert_eq!(kv.get("REGION").map(String::as_str), Some("us-east-1"));
+    assert_eq!(
+        kv.get("VPC_ID").map(String::as_str),
+        Some("vpc-0123456789abcdef0")
+    );
+    assert_eq!(
+        kv.get("SG_NAME").map(String::as_str),
+        Some("qeminga-kvm-arm64-702-1")
+    );
+
+    let td1 = fx.teardown(&[]);
+    assert!(
+        td1.status.success(),
+        "teardown must reconcile and delete SG created before lost reply:\n{}",
+        text(&td1)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+    let calls = fx.calls();
+    assert!(calls.contains("ec2 describe-security-groups"), "{calls}");
+    assert!(
+        calls.contains(
+            "ec2 delete-security-group --region us-east-1 --group-id sg-02222222222222222"
+        ),
+        "{calls}"
+    );
+
+    fx.clear_calls();
+    let td2 = fx.teardown(&[]);
+    assert!(
+        td2.status.success(),
+        "replay after recovered SG deletion must exit 0:\n{}",
+        text(&td2)
+    );
+    assert!(fx.calls().is_empty());
+}
+
+#[test]
+fn aws_arm64_reconcile_hard_rejected_create_sg_exits_cleanly() {
+    // Genuine CreateSecurityGroup rejection (nothing created server-side) -> teardown exits 0 cleanly.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("703", "sg_hard_fail").status.success());
+
+    let td = fx.teardown(&[]);
+    assert!(td.status.success(), "{}", text(&td));
+    let calls = fx.calls();
+    assert!(calls.contains("ec2 describe-security-groups"), "{calls}");
+    assert!(!calls.contains("ec2 delete-security-group"), "{calls}");
+}
+
+#[test]
+fn aws_arm64_reconcile_describe_error_fails_teardown_nonzero() {
+    // Describe API error during reconciliation must fail teardown non-zero.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("709", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_DESCRIBE_FAIL", "instances")]);
+    assert!(
+        !td.status.success(),
+        "teardown must fail non-zero when instance reconciliation describe fails"
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_delayed_sg_discovery_retries_until_visible() {
+    // Eventual consistency on lost CreateSecurityGroup reply: first describe returns
+    // empty ("None"), second returns sg-02222222222222222.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("704", "lost_sg_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_SG_DELAY", "1")]);
+    assert!(
+        td.status.success(),
+        "teardown must retry SG discovery after initial empty describe:\n{}",
+        text(&td)
+    );
+    assert!(
+        fx.server_flag("sg_deleted"),
+        "delayed SG must be discovered and deleted in a single teardown"
+    );
+    assert_eq!(fx.server_count("sg_desc_calls"), "2");
+}
+
+#[test]
+fn aws_arm64_reconcile_delayed_instance_discovery_retries_until_visible() {
+    // Eventual consistency on lost RunInstances reply: first describe-instances
+    // returns empty, second returns i-09999999999999999.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("705", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_INST_DELAY", "1")]);
+    assert!(
+        td.status.success(),
+        "teardown must retry instance discovery after initial empty describe:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(fx.server_flag("sg_deleted"));
+    assert_eq!(fx.server_count("inst_desc_calls"), "2");
+}
+
+#[test]
+fn aws_arm64_reconcile_dependency_violation_refreshes_hidden_instance() {
+    // Extreme propagation lag: instance stays hidden for all 4 initial describe-instances
+    // attempts, then becomes visible once delete-security-group hits DependencyViolation;
+    // teardown must refresh instance discovery, terminate it, and delete the SG.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("706", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_INST_DELAY", "4")]);
+    assert!(
+        td.status.success(),
+        "teardown must re-discover and terminate attached instance on DependencyViolation:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(fx.server_flag("sg_deleted"));
+    let inst_calls: u32 = fx.server_count("inst_desc_calls").parse().unwrap();
+    assert!(
+        inst_calls >= 5,
+        "expected refresh describe-instances after initial 4 attempts on DependencyViolation, got {inst_calls}"
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_exhausted_ambiguous_sg_discovery_fails_closed_then_recovers() {
+    // Ambiguous CreateSecurityGroup where lookup exhausts all 4 attempts must fail
+    // closed and report region + group name; a later retry deletes the group cleanly.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("707", "lost_sg_reply").status.success());
+
+    let td1 = fx.teardown(&[("FAKE_SG_DELAY", "4")]);
+    let td1_out = text(&td1);
+    assert!(
+        !td1.status.success(),
+        "exhausting SG discovery after an unconfirmed CreateSecurityGroup must fail non-zero:\n{td1_out}"
+    );
+    assert!(
+        td1_out.contains("us-east-1") && td1_out.contains("qeminga-kvm-arm64-707-1"),
+        "incomplete SG cleanup diagnostic must include region and group name:\n{td1_out}"
+    );
+    assert!(!fx.server_flag("sg_deleted"));
+
+    let td2 = fx.teardown(&[("FAKE_SG_DELAY", "4")]);
+    assert!(td2.status.success(), "{}", text(&td2));
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_twelfth_attempt_instance_recovery_runs_final_sg_delete() {
+    // Instance becomes visible on the 12th DependencyViolation attempt (4 initial +
+    // 11 failed refreshes + 12th refresh = 16th describe-instances call). Teardown
+    // must terminate the instance and run one final SG delete in the same invocation.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("708", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_INST_DELAY", "15")]);
+    assert!(
+        td.status.success(),
+        "teardown must perform one final SG delete after 12th-attempt instance recovery:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_fresh_sg_temporary_not_found_retries_and_deletes() {
+    // Freshly created SG returns temporary InvalidGroup.NotFound on ingress and on
+    // the first delete-security-group call; teardown must retry and confirm deletion.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("710", "fresh_sg_not_found").status.success());
+
+    let td = fx.teardown(&[("FAKE_DEL_NOT_FOUND", "1")]);
+    assert!(
+        td.status.success(),
+        "teardown must retry temporary InvalidGroup.NotFound on a freshly created SG:\n{}",
+        text(&td)
+    );
+    assert!(
+        fx.server_flag("sg_deleted"),
+        "fresh SG must actually be deleted after retrying temporary InvalidGroup.NotFound"
+    );
+    assert_eq!(fx.server_count("sg_del_calls"), "2");
+}
+
+#[test]
+fn aws_arm64_reconcile_fresh_sg_persistent_not_found_fails_closed_then_deletes() {
+    // Freshly created SG whose ingress authorization failed must never be marked
+    // SG_OBSERVED; persistent InvalidGroup.NotFound across all 4 delete attempts
+    // must fail closed rather than silently succeeding, and a later retry deletes it.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("711", "fresh_sg_not_found").status.success());
+    assert_eq!(
+        fx.state_kv().get("SG_OBSERVED"),
+        None,
+        "fresh SG whose ingress authorization failed must never be marked SG_OBSERVED"
+    );
+
+    let td1 = fx.teardown(&[("FAKE_DEL_NOT_FOUND", "4")]);
+    assert!(
+        !td1.status.success(),
+        "persistent InvalidGroup.NotFound on an acknowledged SG must fail closed:\n{}",
+        text(&td1)
+    );
+    assert!(!fx.server_flag("sg_deleted"));
+    assert_eq!(fx.state_kv().get("SG_OBSERVED"), None);
+
+    let td2 = fx.teardown(&[("FAKE_DEL_NOT_FOUND", "4")]);
+    assert!(td2.status.success(), "{}", text(&td2));
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_persists_per_resource_milestones_across_retries_and_replay() {
+    // Lost RunInstances reply: first teardown terminates instance (persisting
+    // RUN_STATE=terminated) then SG delete fails once with InternalError; second
+    // teardown deletes the SG; third replay exits 0 with zero AWS calls.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("712", "lost_run_reply").status.success());
+
+    let td1 = fx.teardown(&[("FAKE_DEL_FAIL_ONCE", "1")]);
+    assert!(
+        !td1.status.success(),
+        "first teardown must fail when delete-security-group returns InternalError"
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(!fx.server_flag("sg_deleted"));
+    assert_eq!(
+        fx.state_kv().get("RUN_STATE").map(String::as_str),
+        Some("terminated")
+    );
+
+    let td2 = fx.teardown(&[("FAKE_DEL_FAIL_ONCE", "1")]);
+    assert!(
+        td2.status.success(),
+        "retry teardown must delete remaining SG and succeed without flagging already-terminated instance:\n{}",
+        text(&td2)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+    assert_eq!(
+        fx.state_kv().get("SG_CREATE_STATE").map(String::as_str),
+        Some("deleted")
+    );
+
+    fx.clear_calls();
+    let td3 = fx.teardown(&[]);
+    assert!(td3.status.success(), "{}", text(&td3));
+    assert!(
+        fx.calls().is_empty(),
+        "idempotent replay after retired cleanup should make no AWS calls"
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_lost_delete_reply_for_observed_sg_across_retries() {
+    // Lost DeleteSecurityGroup reply for a previously observed group while describe
+    // is temporarily unreachable: teardown #1 fails with SG_OBSERVED=1 and
+    // SG_DELETE_SUBMITTED=1 persisted; teardown #2 sees InvalidGroup.NotFound,
+    // confirms absence by ID, and retires SG_CREATE_STATE=deleted; teardown #3
+    // replays with zero AWS calls.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("713", "lost_sg_reply").status.success());
+
+    let td1 = fx.teardown(&[
+        ("FAKE_DEL_LOST_REPLY", "1"),
+        ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+    ]);
+    assert!(
+        !td1.status.success(),
+        "teardown #1 must fail when delete reply is lost and immediate describe fails"
+    );
+    assert!(fx.server_flag("sg_deleted"));
+    let kv1 = fx.state_kv();
+    assert_eq!(kv1.get("SG_OBSERVED").map(String::as_str), Some("1"));
+    assert_eq!(
+        kv1.get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1")
+    );
+
+    let td2 = fx.teardown(&[]);
+    assert!(
+        td2.status.success(),
+        "teardown #2 must confirm absence by ID after lost delete reply on observed group:\n{}",
+        text(&td2)
+    );
+    let calls = fx.calls();
+    assert!(
+        calls.contains("Name=group-id,Values=sg-02222222222222222"),
+        "expected absence confirmation by group-id:\n{calls}"
+    );
+    assert_eq!(
+        fx.state_kv().get("SG_CREATE_STATE").map(String::as_str),
+        Some("deleted")
+    );
+
+    fx.clear_calls();
+    let td3 = fx.teardown(&[]);
+    assert!(td3.status.success(), "{}", text(&td3));
+    assert!(fx.calls().is_empty());
+}
+
+#[test]
+fn aws_arm64_reconcile_lost_delete_reply_in_single_teardown_when_describe_reachable() {
+    // Lost DeleteSecurityGroup reply when describe IS reachable during teardown #1:
+    // teardown immediately reconciles absence by ID and exits 0 in one invocation.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("714", "lost_sg_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_DEL_LOST_REPLY", "1")]);
+    assert!(
+        td.status.success(),
+        "teardown should reconcile lost delete reply in one invocation when describe confirms absence:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_lost_delete_reply_for_launch_observed_sg() {
+    // A group observed via authorize-security-group-ingress during launch
+    // (SG_OBSERVED=1 persisted by cmd_launch) also reconciles a lost delete reply.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("715", "lost_run_reply").status.success());
+    assert_eq!(
+        fx.state_kv().get("SG_OBSERVED").map(String::as_str),
+        Some("1")
+    );
+
+    let td1 = fx.teardown(&[
+        ("FAKE_DEL_LOST_REPLY", "1"),
+        ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+    ]);
+    assert!(!td1.status.success());
+
+    let td2 = fx.teardown(&[]);
+    assert!(
+        td2.status.success(),
+        "teardown #2 must reconcile lost delete reply for launch-observed SG:\n{}",
+        text(&td2)
+    );
+    assert_eq!(
+        fx.state_kv().get("SG_CREATE_STATE").map(String::as_str),
+        Some("deleted")
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_denied_delete_stays_retryable_despite_empty_id_lookups() {
+    // Explicitly denied DeleteSecurityGroup (UnauthorizedOperation) on an observed
+    // group while ID lookups temporarily return empty during propagation must fail
+    // closed without probing absence or marking deleted, staying retryable once
+    // permissions are restored.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("716", "lost_run_reply").status.success());
+
+    let td_denied = fx.teardown(&[("FAKE_DEL_DENIED", "1"), ("FAKE_SG_ID_DELAY", "2")]);
+    assert!(
+        !td_denied.status.success(),
+        "explicitly denied delete must fail closed even if ID lookups return empty:\n{}",
+        text(&td_denied)
+    );
+    assert!(!fx.server_flag("sg_deleted"));
+    let kv = fx.state_kv();
+    assert_eq!(
+        kv.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv.get("SG_DELETE_SUBMITTED"), None);
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("Name=group-id,Values="),
+        "definitive delete rejection must not run absence-by-ID reconciliation:\n{calls}"
+    );
+
+    let td_retry = fx.teardown(&[]);
+    assert!(
+        td_retry.status.success(),
+        "retry after delete permission restored must delete SG:\n{}",
+        text(&td_retry)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_post_loop_denied_delete_stays_retryable_despite_empty_id_lookups() {
+    // Same definitive UnauthorizedOperation on the post-loop final delete after
+    // late instance recovery on the 12th DependencyViolation attempt.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("717", "lost_run_reply").status.success());
+
+    let td_denied = fx.teardown(&[
+        ("FAKE_INST_DELAY", "15"),
+        ("FAKE_DEL_DENIED", "1"),
+        ("FAKE_SG_ID_DELAY", "2"),
+    ]);
+    assert!(
+        !td_denied.status.success(),
+        "post-loop denied delete must fail closed even if ID lookups return empty:\n{}",
+        text(&td_denied)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(!fx.server_flag("sg_deleted"));
+    let kv = fx.state_kv();
+    assert_eq!(
+        kv.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv.get("SG_DELETE_SUBMITTED"), None);
+
+    let td_retry = fx.teardown(&[]);
+    assert!(
+        td_retry.status.success(),
+        "retry after post-loop denied delete must delete SG:\n{}",
+        text(&td_retry)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_transient_denial_preserves_prior_delete_submission() {
+    // When a prior unconfirmed delete already persisted SG_DELETE_SUBMITTED=1,
+    // a subsequent UnauthorizedOperation must fail closed AND keep the marker so
+    // teardown #3 still reconciles the earlier lost-reply delete once restored.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("718", "lost_sg_reply").status.success());
+
+    let td1 = fx.teardown(&[
+        ("FAKE_DEL_LOST_REPLY", "1"),
+        ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+    ]);
+    assert!(!td1.status.success());
+
+    let td2 = fx.teardown(&[("FAKE_DEL_DENIED", "1")]);
+    assert!(!td2.status.success());
+    assert_eq!(
+        fx.state_kv().get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1")
+    );
+
+    let td3 = fx.teardown(&[]);
+    assert!(
+        td3.status.success(),
+        "teardown #3 must still reconcile earlier lost-reply delete after transient denial:\n{}",
+        text(&td3)
+    );
+}
+
+#[test]
+fn aws_arm64_reconcile_sg_delete_scopes_single_http_attempt_below_cli_retries() {
+    // Even with inherited AWS_MAX_ATTEMPTS=5, delete-security-group must scope
+    // AWS_MAX_ATTEMPTS=1 so a dropped reply surfaces directly to the shell instead
+    // of retrying internally into InvalidGroup.NotFound or UnauthorizedOperation,
+    // while keeping describe-security-groups at the inherited retry budget.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("719", "lost_sg_reply").status.success());
+
+    let td1 = fx.teardown(&[
+        ("AWS_MAX_ATTEMPTS", "5"),
+        ("FAKE_DEL_LOST_REPLY", "1"),
+        ("FAKE_DEL_RETRY_DENIED", "1"),
+        ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+    ]);
+    assert!(!td1.status.success());
+    assert_eq!(
+        fx.server_count("sg_del_calls"),
+        "1",
+        "delete-security-group must issue strictly one HTTP attempt per CLI call"
+    );
+    assert_eq!(
+        fx.server_count("sg_desc_max_attempts"),
+        "5",
+        "AWS_MAX_ATTEMPTS=1 must remain scoped to delete-security-group"
+    );
+    assert_eq!(
+        fx.state_kv().get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1"),
+        "internal CLI retry must not turn a dropped delete reply into UnauthorizedOperation"
+    );
+
+    let td2 = fx.teardown(&[("AWS_MAX_ATTEMPTS", "5")]);
+    assert!(
+        td2.status.success(),
+        "teardown #2 must confirm absence by ID and succeed:\n{}",
+        text(&td2)
+    );
+    assert_eq!(
+        fx.server_count("sg_del_calls"),
+        "2",
+        "teardown #2 should send only one HTTP delete request before confirming absence"
+    );
+    assert_eq!(fx.server_count("sg_desc_max_attempts"), "5");
+
+    fx.clear_calls();
+    let td3 = fx.teardown(&[("AWS_MAX_ATTEMPTS", "5")]);
+    assert!(td3.status.success(), "{}", text(&td3));
+    assert!(fx.calls().is_empty());
+}
+
+#[test]
+fn aws_arm64_reconcile_throttled_sg_delete_retries_within_teardown() {
+    // First DeleteSecurityGroup is throttled (RequestLimitExceeded), second succeeds.
+    // Even with AWS_MAX_ATTEMPTS=1 on the CLI call, the shell retries with backoff
+    // within one teardown invocation and cleans up.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("720", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_DEL_THROTTLE", "1"), ("FAKE_SG_ID_DELAY", "2")]);
+    assert!(
+        td.status.success(),
+        "throttled SG delete must retry within teardown and succeed on attempt 2:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+    assert_eq!(fx.server_count("sg_del_calls"), "2");
+    let kv = fx.state_kv();
+    assert_eq!(
+        kv.get("SG_CREATE_STATE").map(String::as_str),
+        Some("deleted")
+    );
+    assert_eq!(kv.get("SG_DELETE_SUBMITTED"), None);
+}
+
+#[test]
+fn aws_arm64_reconcile_exhausted_throttled_sg_delete_fails_closed_then_recovers() {
+    // Persistent throttling across all 4 bounded shell retries while ID lookups
+    // temporarily return empty must fail closed (never probe absence or mark
+    // deleted), leaving the group eligible for cleanup on a subsequent teardown.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("721", "lost_run_reply").status.success());
+
+    let td1 = fx.teardown(&[("FAKE_DEL_THROTTLE", "4"), ("FAKE_SG_ID_DELAY", "2")]);
+    assert!(
+        !td1.status.success(),
+        "exhausted throttle retries must fail closed:\n{}",
+        text(&td1)
+    );
+    assert!(!fx.server_flag("sg_deleted"));
+    assert_eq!(fx.server_count("sg_del_calls"), "4");
+    let kv = fx.state_kv();
+    assert_eq!(
+        kv.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv.get("SG_DELETE_SUBMITTED"), None);
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("Name=group-id,Values="),
+        "throttled delete must not run absence-by-ID reconciliation:\n{calls}"
+    );
+
+    let td2 = fx.teardown(&[]);
+    assert!(td2.status.success(), "{}", text(&td2));
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_post_loop_throttled_sg_delete_retries_and_succeeds() {
+    // Post-loop final delete after 12th-attempt instance recovery also retries
+    // explicit RequestLimitExceeded throttling and succeeds in one teardown.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("722", "lost_run_reply").status.success());
+
+    let td = fx.teardown(&[("FAKE_INST_DELAY", "15"), ("FAKE_DEL_THROTTLE", "1")]);
+    assert!(
+        td.status.success(),
+        "throttled post-loop final delete must retry and succeed:\n{}",
+        text(&td)
+    );
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(fx.server_flag("sg_deleted"));
+    assert_eq!(fx.server_count("sg_del_calls"), "2");
+}
+
+#[test]
+fn aws_arm64_reconcile_partial_state_write_failure_preserves_state_and_skips_ec2() {
+    // State-file write failure inside attempt_delete_sg_retrying_throttles (invoked
+    // in an `if` condition where bash disables `errexit`): limit file size to 24 bytes
+    // with SIGXFSZ ignored so `REGION=us-east-1` succeeds and later lines fail with
+    // EFBIG. The original state.env bytes must survive intact, no temp files may
+    // remain, no EC2 delete may be sent, and lifting the limit must delete the group.
+    let fx = ReconcileFixture::new();
+    assert!(!fx.launch("723", "lost_run_reply").status.success());
+    let prep = fx.teardown(&[("FAKE_DEL_DENIED", "1")]);
+    assert!(!prep.status.success());
+    assert!(fx.server_flag("instance_terminated"));
+    assert!(!fx.server_flag("sg_deleted"));
+
+    let orig_state_bytes = fx.state_bytes();
+    fx.clear_calls();
+    fx.remove_server_file("sg_del_calls");
+
+    let limited = fx.teardown_with_fsize_limit(24, &[("FAKE_DEL_DENIED", "1")]);
+    assert!(
+        !limited.status.success(),
+        "teardown must fail when state.env persistence fails:\n{}",
+        text(&limited)
+    );
+    assert_eq!(
+        fx.state_bytes(),
+        orig_state_bytes,
+        "partial state.env write must preserve the previous complete state.env byte-for-byte"
+    );
+    assert!(
+        fx.calls().is_empty(),
+        "failed state persistence must abort before calling EC2:\n{}",
+        fx.calls()
+    );
+    assert!(
+        !fx.server_flag("sg_del_calls"),
+        "no delete-security-group call may be sent after state persistence failure"
+    );
+    for entry in std::fs::read_dir(&fx.state).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name_str = name.to_string_lossy();
+        assert!(
+            !name_str.starts_with(".state.env.") && !name_str.starts_with(".sg-del.err."),
+            "temporary file should be cleaned up on write failure: {name:?}"
+        );
+    }
+
+    let recover = fx.teardown(&[]);
+    assert!(
+        recover.status.success(),
+        "after lifting write limit and denial, teardown must still delete the SG:\n{}",
+        text(&recover)
+    );
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_stderr_mktemp_failure_skips_ec2_and_avoids_spurious_marker() {
+    // Targeted failure creating `.sg-del.err.*` before any prior delete submission
+    // must send zero EC2 requests and introduce no SG_DELETE_SUBMITTED marker, so a
+    // later teardown hitting transient InvalidGroup.NotFound + empty ID lookups
+    // still fails closed instead of falsely marking the group deleted.
+    let fx = ReconcileFixture::new();
+    let extra_bin = fx.install_failing_sg_err_mktemp();
+    assert!(!fx.launch("724", "lost_run_reply").status.success());
+    assert!(!fx.teardown(&[("FAKE_DEL_DENIED", "1")]).status.success());
+
+    let orig_bytes = fx.state_bytes();
+    fx.clear_calls();
+    fx.remove_server_file("sg_del_calls");
+
+    let mktemp_fail = fx.teardown_with_extra_bin(&extra_bin, &[]);
+    assert!(
+        !mktemp_fail.status.success(),
+        "teardown must fail when stderr temp file creation fails:\n{}",
+        text(&mktemp_fail)
+    );
+    assert!(
+        fx.calls().is_empty(),
+        "failed mktemp must send zero EC2 requests:\n{}",
+        fx.calls()
+    );
+    assert!(!fx.server_flag("sg_del_calls"));
+    assert_eq!(
+        fx.state_kv().get("SG_DELETE_SUBMITTED"),
         None,
         "failed mktemp before calling EC2 must not persist SG_DELETE_SUBMITTED=1"
     );
-    assert_eq!(
-        std::fs::read(state_s1.join("state.env")).unwrap(),
-        orig_s1_bytes
-    );
+    assert_eq!(fx.state_bytes(), orig_bytes);
 
-    let td_s1_nf = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_s1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
-            ("FAKE_DEL_NOT_FOUND", "4"),
-            ("FAKE_SG_ID_DELAY", "2"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
+    let td_nf = fx.teardown(&[("FAKE_DEL_NOT_FOUND", "4"), ("FAKE_SG_ID_DELAY", "2")]);
     assert!(
-        !td_s1_nf.status.success(),
+        !td_nf.status.success(),
         "without a real prior delete submission, InvalidGroup.NotFound + empty ID lookups must fail closed:\n{}",
-        text(&td_s1_nf)
+        text(&td_nf)
     );
-    assert!(!srv_s1.join("sg_deleted").exists());
-    let td_s1_final = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_s1.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_s1_final.status.success(), "{}", text(&td_s1_final));
-    assert!(srv_s1.join("sg_deleted").exists());
+    assert!(!fx.server_flag("sg_deleted"));
 
-    // S2: Prior genuinely uncertain delete -> mktemp failure must preserve SG_DELETE_SUBMITTED=1.
-    let srv_s2 = tmp.path().join("srv_s2");
-    let state_s2 = tmp.path().join("state_s2");
-    let log_s2 = tmp.path().join("log_s2");
-    std::fs::create_dir(&srv_s2).unwrap();
-    let launch_s2 = run_aws_script(
-        &[
-            "launch",
-            "--state-dir",
-            state_s2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-            "--instance-type",
-            "c6g.metal",
-            "--run-id",
-            "725",
-            "--run-attempt",
-            "1",
-        ],
-        &[
-            ("FAKE_MODE", "lost_sg_reply"),
-            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
-        ],
-        Some(&bin),
-    );
-    assert!(!launch_s2.status.success());
-    let td_s2_1 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_s2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
-            ("FAKE_DEL_LOST_REPLY", "1"),
-            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(!td_s2_1.status.success());
-    std::fs::write(&log_s2, "").unwrap();
-    let td_s2_mktemp_fail = Command::new("bash")
-        .arg(aws_script())
-        .args([
-            "teardown",
-            "--state-dir",
-            state_s2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ])
-        .env("PATH", &path_fail_mktemp)
-        .env("FAKE_SERVER_DIR", srv_s2.to_str().unwrap())
-        .env("FAKE_CALL_LOG", log_s2.to_str().unwrap())
-        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
-        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
-        .output()
-        .expect("run teardown S2 with failing mktemp");
-    assert!(!td_s2_mktemp_fail.status.success());
-    assert!(std::fs::read_to_string(&log_s2).unwrap().is_empty());
-    let kv_s2_after = parse_kv_file(&state_s2.join("state.env"));
+    let td_final = fx.teardown(&[]);
+    assert!(td_final.status.success(), "{}", text(&td_final));
+    assert!(fx.server_flag("sg_deleted"));
+}
+
+#[test]
+fn aws_arm64_reconcile_stderr_mktemp_failure_preserves_prior_delete_submission() {
+    // When a genuinely uncertain earlier delete already persisted SG_DELETE_SUBMITTED=1,
+    // a subsequent `.sg-del.err.*` mktemp failure must fail closed while preserving the
+    // marker so recovery still reconciles absence by ID.
+    let fx = ReconcileFixture::new();
+    let extra_bin = fx.install_failing_sg_err_mktemp();
+    assert!(!fx.launch("725", "lost_sg_reply").status.success());
+
+    let td1 = fx.teardown(&[
+        ("FAKE_DEL_LOST_REPLY", "1"),
+        ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+    ]);
+    assert!(!td1.status.success());
+
+    fx.clear_calls();
+    let mktemp_fail = fx.teardown_with_extra_bin(&extra_bin, &[]);
+    assert!(!mktemp_fail.status.success());
+    assert!(fx.calls().is_empty());
     assert_eq!(
-        kv_s2_after.get("SG_DELETE_SUBMITTED").map(String::as_str),
+        fx.state_kv().get("SG_DELETE_SUBMITTED").map(String::as_str),
         Some("1")
     );
-    let td_s2_3 = run_aws_script(
-        &[
-            "teardown",
-            "--state-dir",
-            state_s2.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ],
-        &[
-            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
-            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ],
-        Some(&bin),
-    );
-    assert!(td_s2_3.status.success(), "{}", text(&td_s2_3));
+
+    let td3 = fx.teardown(&[]);
+    assert!(td3.status.success(), "{}", text(&td3));
 }

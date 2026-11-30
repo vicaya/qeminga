@@ -1331,7 +1331,8 @@ terminate_and_wait_instances() {
 }
 
 # Attempt to delete an ephemeral security group once.
-# Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound), 1 (other error).
+# Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound),
+#          4 (definitive rejection; group not deleted), 1 (ambiguous/5xx/transport error).
 attempt_delete_sg() {
     local region="$1" sg_id="$2" state_dir="$3"
     local sg_err="" err_text=""
@@ -1348,6 +1349,14 @@ attempt_delete_sg() {
             ;;
         *DependencyViolation*)
             return 2
+            ;;
+        *InternalError* | *InternalFailure* | *ServiceUnavailable* | *Unavailable*)
+            echo "teardown: error deleting security group $sg_id: $err_text" >&2
+            return 1
+            ;;
+        *"An error occurred ("*") when calling the DeleteSecurityGroup operation"* | *UnauthorizedOperation* | *AccessDenied* | *AuthFailure* | *InvalidClientTokenId* | *SignatureDoesNotMatch* | *ExpiredToken* | *RequestExpired* | *OptInRequired* | *Blocked* | *RequestLimitExceeded* | *Throttling* | *DryRunOperation* | *CannotDelete* | *"Unable to locate credentials"* | *"Could not connect to the endpoint URL"*)
+            echo "teardown: delete-security-group rejected for $sg_id: $err_text" >&2
+            return 4
             ;;
         *)
             echo "teardown: error deleting security group $sg_id: $err_text" >&2
@@ -1563,6 +1572,13 @@ cmd_teardown() {
                 [ "$reconcile_sleep" -eq 0 ] || sleep "$reconcile_sleep"
                 continue
             fi
+            if [ "$del_rc" -eq 4 ]; then
+                if [ "$prior_delete_submitted" -eq 0 ]; then
+                    sg_delete_submitted=""
+                    persist_teardown_state
+                fi
+                break
+            fi
             if [ "$del_rc" -ne 2 ]; then
                 if [ "$sg_observed" = "1" ] && confirm_sg_absent_by_id "$region" "$sg_id" 2 "$reconcile_sleep"; then
                     sg_deleted=1
@@ -1628,7 +1644,7 @@ cmd_teardown() {
                     sg_create_state="deleted"
                     sg_delete_submitted=""
                     persist_teardown_state
-                elif [ "$del_rc" -eq 2 ] || [ "$del_rc" -eq 3 ]; then
+                elif [ "$del_rc" -eq 2 ] || [ "$del_rc" -eq 3 ] || [ "$del_rc" -eq 4 ]; then
                     sg_delete_submitted=""
                     persist_teardown_state
                 fi

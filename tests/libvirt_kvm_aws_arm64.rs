@@ -2019,6 +2019,15 @@ case "$args" in
         fi
         if [[ "$args" == *"Name=group-id,Values=sg-"* ]]; then
             if [ -f "$FAKE_SERVER_DIR/sg_id" ] && [ ! -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
+                idn=0
+                [ -f "$FAKE_SERVER_DIR/sg_id_desc_calls" ] && idn="$(cat "$FAKE_SERVER_DIR/sg_id_desc_calls")"
+                idn=$((idn + 1))
+                echo "$idn" > "$FAKE_SERVER_DIR/sg_id_desc_calls"
+                id_delay="${FAKE_SG_ID_DELAY:-0}"
+                if [ "$idn" -le "$id_delay" ]; then
+                    echo "None"
+                    exit 0
+                fi
                 stored_sg="$(cat "$FAKE_SERVER_DIR/sg_id")"
                 if [[ "$args" == *"Name=group-id,Values=${stored_sg}"* ]]; then
                     echo "$stored_sg"
@@ -2061,6 +2070,10 @@ case "$args" in
         [ -f "$FAKE_SERVER_DIR/sg_del_calls" ] && dn="$(cat "$FAKE_SERVER_DIR/sg_del_calls")"
         dn=$((dn + 1))
         echo "$dn" > "$FAKE_SERVER_DIR/sg_del_calls"
+        if [ "${FAKE_DEL_DENIED:-0}" = "1" ]; then
+            echo 'An error occurred (UnauthorizedOperation) when calling the DeleteSecurityGroup operation: You are not authorized to perform this operation.' >&2
+            exit 254
+        fi
         if [ -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
             echo 'An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation' >&2
             exit 254
@@ -3177,5 +3190,270 @@ esac
     assert_eq!(
         kv_n3_done.get("SG_CREATE_STATE").map(String::as_str),
         Some("deleted")
+    );
+
+    // Subcase O1: Explicitly denied DeleteSecurityGroup (UnauthorizedOperation) on an
+    // observed group while ID lookups temporarily return empty during EC2 propagation.
+    // Teardown MUST NOT probe absence or mark SG_CREATE_STATE=deleted; once permissions
+    // are restored, a retry teardown must delete the group.
+    let srv_o1 = tmp.path().join("srv_o1");
+    let state_o1 = tmp.path().join("state_o1");
+    let log_o1 = tmp.path().join("log_o1");
+    std::fs::create_dir(&srv_o1).unwrap();
+    let launch_o1 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_o1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "716",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_o1.status.success());
+    let td_o1_denied = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
+            ("FAKE_DEL_DENIED", "1"),
+            ("FAKE_SG_ID_DELAY", "2"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !td_o1_denied.status.success(),
+        "explicitly denied delete must fail closed even if ID lookups return empty:\n{}",
+        text(&td_o1_denied)
+    );
+    assert!(!srv_o1.join("sg_deleted").exists());
+    let kv_o1_denied = parse_kv_file(&state_o1.join("state.env"));
+    assert_eq!(
+        kv_o1_denied.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv_o1_denied.get("SG_DELETE_SUBMITTED"), None);
+    let calls_o1 = std::fs::read_to_string(&log_o1).unwrap();
+    assert!(
+        !calls_o1.contains("Name=group-id,Values="),
+        "definitive delete rejection must not run absence-by-ID reconciliation:\n{calls_o1}"
+    );
+    let td_o1_retry = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o1.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_o1_retry.status.success(),
+        "retry after delete permission restored must delete SG:\n{}",
+        text(&td_o1_retry)
+    );
+    assert!(srv_o1.join("sg_deleted").exists());
+
+    // Subcase O2: Same definitive UnauthorizedOperation on the post-loop final delete
+    // after late instance recovery on the 12th DependencyViolation attempt.
+    let srv_o2 = tmp.path().join("srv_o2");
+    let state_o2 = tmp.path().join("state_o2");
+    let log_o2 = tmp.path().join("log_o2");
+    std::fs::create_dir(&srv_o2).unwrap();
+    let launch_o2 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_o2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "717",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_o2.status.success());
+    let td_o2_denied = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
+            ("FAKE_INST_DELAY", "15"),
+            ("FAKE_DEL_DENIED", "1"),
+            ("FAKE_SG_ID_DELAY", "2"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !td_o2_denied.status.success(),
+        "post-loop denied delete must fail closed even if ID lookups return empty:\n{}",
+        text(&td_o2_denied)
+    );
+    assert!(srv_o2.join("instance_terminated").exists());
+    assert!(!srv_o2.join("sg_deleted").exists());
+    let kv_o2_denied = parse_kv_file(&state_o2.join("state.env"));
+    assert_eq!(
+        kv_o2_denied.get("SG_CREATE_STATE").map(String::as_str),
+        Some("created")
+    );
+    assert_eq!(kv_o2_denied.get("SG_DELETE_SUBMITTED"), None);
+    let td_o2_retry = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o2.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_o2_retry.status.success(),
+        "retry after post-loop denied delete must delete SG:\n{}",
+        text(&td_o2_retry)
+    );
+    assert!(srv_o2.join("sg_deleted").exists());
+
+    // Subcase O3: Prior unconfirmed delete already persisted SG_DELETE_SUBMITTED=1,
+    // then teardown #2 is rejected with UnauthorizedOperation (e.g., temporary cred error).
+    // Teardown #2 must fail closed AND keep SG_DELETE_SUBMITTED=1 so teardown #3 still
+    // reconciles the earlier lost-reply delete once permissions are restored.
+    let srv_o3 = tmp.path().join("srv_o3");
+    let state_o3 = tmp.path().join("state_o3");
+    let log_o3 = tmp.path().join("log_o3");
+    std::fs::create_dir(&srv_o3).unwrap();
+    let launch_o3 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_o3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "718",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_o3.status.success());
+    let td_o3_1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
+            ("FAKE_DEL_LOST_REPLY", "1"),
+            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_o3_1.status.success());
+    let td_o3_2 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
+            ("FAKE_DEL_DENIED", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_o3_2.status.success());
+    let kv_o3_2 = parse_kv_file(&state_o3.join("state.env"));
+    assert_eq!(
+        kv_o3_2.get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1")
+    );
+    let td_o3_3 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_o3.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_o3.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_o3.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_o3_3.status.success(),
+        "teardown #3 must still reconcile earlier lost-reply delete after transient denial:\n{}",
+        text(&td_o3_3)
     );
 }

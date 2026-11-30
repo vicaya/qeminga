@@ -3929,9 +3929,10 @@ esac
     );
     for entry in std::fs::read_dir(&state_r).unwrap() {
         let name = entry.unwrap().file_name();
+        let name_str = name.to_string_lossy();
         assert!(
-            !name.to_string_lossy().starts_with(".state.env."),
-            "temporary state file should be cleaned up on write failure: {name:?}"
+            !name_str.starts_with(".state.env.") && !name_str.starts_with(".sg-del.err."),
+            "temporary file should be cleaned up on write failure: {name:?}"
         );
     }
 
@@ -3957,4 +3958,264 @@ esac
         text(&td_r_recover)
     );
     assert!(srv_r.join("sg_deleted").exists());
+
+    // Subcase S: Targeted failure creating the temporary stderr file (`.sg-del.err.*`).
+    // Preparing the stderr file BEFORE persisting SG_DELETE_SUBMITTED=1 ensures:
+    //   S1: A failed mktemp sends zero EC2 requests and introduces no SG_DELETE_SUBMITTED
+    //       marker, so a later teardown hitting transient InvalidGroup.NotFound + empty ID
+    //       lookups still fails closed instead of falsely marking the group deleted.
+    //   S2: When a genuinely uncertain earlier delete already persisted SG_DELETE_SUBMITTED=1,
+    //       a subsequent mktemp failure fails closed while preserving SG_DELETE_SUBMITTED=1.
+    let bin_fail_err_mktemp = tmp.path().join("bin_fail_err_mktemp");
+    std::fs::create_dir(&bin_fail_err_mktemp).unwrap();
+    let real_mktemp = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v mktemp"])
+            .output()
+            .expect("locate mktemp")
+            .stdout,
+    )
+    .unwrap();
+    let real_mktemp = real_mktemp.trim();
+    assert!(!real_mktemp.is_empty());
+    write_executable(
+        &bin_fail_err_mktemp.join("mktemp"),
+        &format!(
+            r#"#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        *.sg-del.err.*)
+            echo "mktemp: simulated failure for $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+exec '{real_mktemp}' "$@"
+"#
+        ),
+    );
+    let path_fail_mktemp = format!(
+        "{}:{}:{}",
+        bin_fail_err_mktemp.display(),
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // S1: No prior delete submission -> mktemp failure must introduce no SG_DELETE_SUBMITTED.
+    let srv_s1 = tmp.path().join("srv_s1");
+    let state_s1 = tmp.path().join("state_s1");
+    let log_s1 = tmp.path().join("log_s1");
+    std::fs::create_dir(&srv_s1).unwrap();
+    let launch_s1 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_s1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "724",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_s1.status.success());
+    let td_s1_prep = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_s1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
+            ("FAKE_DEL_DENIED", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_s1_prep.status.success());
+    let orig_s1_bytes = std::fs::read(state_s1.join("state.env")).unwrap();
+    std::fs::write(&log_s1, "").unwrap();
+    let _ = std::fs::remove_file(srv_s1.join("sg_del_calls"));
+
+    let td_s1_mktemp_fail = Command::new("bash")
+        .arg(aws_script())
+        .args([
+            "teardown",
+            "--state-dir",
+            state_s1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ])
+        .env("PATH", &path_fail_mktemp)
+        .env("FAKE_SERVER_DIR", srv_s1.to_str().unwrap())
+        .env("FAKE_CALL_LOG", log_s1.to_str().unwrap())
+        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
+        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
+        .output()
+        .expect("run teardown with failing .sg-del.err.* mktemp");
+    assert!(
+        !td_s1_mktemp_fail.status.success(),
+        "teardown must fail when stderr temp file creation fails:\n{}",
+        text(&td_s1_mktemp_fail)
+    );
+    assert!(
+        std::fs::read_to_string(&log_s1).unwrap().is_empty(),
+        "failed mktemp must send zero EC2 requests:\n{}",
+        std::fs::read_to_string(&log_s1).unwrap()
+    );
+    assert!(!srv_s1.join("sg_del_calls").exists());
+    let kv_s1_after = parse_kv_file(&state_s1.join("state.env"));
+    assert_eq!(
+        kv_s1_after.get("SG_DELETE_SUBMITTED"),
+        None,
+        "failed mktemp before calling EC2 must not persist SG_DELETE_SUBMITTED=1"
+    );
+    assert_eq!(
+        std::fs::read(state_s1.join("state.env")).unwrap(),
+        orig_s1_bytes
+    );
+
+    let td_s1_nf = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_s1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
+            ("FAKE_DEL_NOT_FOUND", "4"),
+            ("FAKE_SG_ID_DELAY", "2"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !td_s1_nf.status.success(),
+        "without a real prior delete submission, InvalidGroup.NotFound + empty ID lookups must fail closed:\n{}",
+        text(&td_s1_nf)
+    );
+    assert!(!srv_s1.join("sg_deleted").exists());
+    let td_s1_final = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_s1.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_s1.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s1.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_s1_final.status.success(), "{}", text(&td_s1_final));
+    assert!(srv_s1.join("sg_deleted").exists());
+
+    // S2: Prior genuinely uncertain delete -> mktemp failure must preserve SG_DELETE_SUBMITTED=1.
+    let srv_s2 = tmp.path().join("srv_s2");
+    let state_s2 = tmp.path().join("state_s2");
+    let log_s2 = tmp.path().join("log_s2");
+    std::fs::create_dir(&srv_s2).unwrap();
+    let launch_s2 = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_s2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "725",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_s2.status.success());
+    let td_s2_1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_s2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
+            ("FAKE_DEL_LOST_REPLY", "1"),
+            ("FAKE_DESCRIBE_AFTER_DEL_FAIL", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_s2_1.status.success());
+    std::fs::write(&log_s2, "").unwrap();
+    let td_s2_mktemp_fail = Command::new("bash")
+        .arg(aws_script())
+        .args([
+            "teardown",
+            "--state-dir",
+            state_s2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ])
+        .env("PATH", &path_fail_mktemp)
+        .env("FAKE_SERVER_DIR", srv_s2.to_str().unwrap())
+        .env("FAKE_CALL_LOG", log_s2.to_str().unwrap())
+        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
+        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
+        .output()
+        .expect("run teardown S2 with failing mktemp");
+    assert!(!td_s2_mktemp_fail.status.success());
+    assert!(std::fs::read_to_string(&log_s2).unwrap().is_empty());
+    let kv_s2_after = parse_kv_file(&state_s2.join("state.env"));
+    assert_eq!(
+        kv_s2_after.get("SG_DELETE_SUBMITTED").map(String::as_str),
+        Some("1")
+    );
+    let td_s2_3 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_s2.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_s2.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_s2.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_s2_3.status.success(), "{}", text(&td_s2_3));
 }

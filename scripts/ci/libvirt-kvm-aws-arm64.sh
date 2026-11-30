@@ -1335,17 +1335,13 @@ terminate_and_wait_instances() {
     fi
 }
 
-# Attempt to delete an ephemeral security group once.
+# Attempt to delete an ephemeral security group once using a pre-created stderr file.
 # Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound),
 #          4 (definitive rejection; group not deleted), 5 (explicit throttle; retryable),
-#          6 (local state/temp error before calling EC2), 1 (ambiguous/5xx/transport error).
+#          1 (ambiguous/5xx/transport error).
 attempt_delete_sg() {
-    local region="$1" sg_id="$2" state_dir="$3"
-    local sg_err="" err_text=""
-    if ! sg_err="$(mktemp "$state_dir/.sg-del.err.XXXXXX")"; then
-        echo "teardown: error: failed to create temp file before deleting security group $sg_id" >&2
-        return 6
-    fi
+    local region="$1" sg_id="$2" sg_err="$3"
+    local err_text=""
     # Disable AWS CLI internal retries so a dropped DeleteSecurityGroup reply
     # surfaces directly to the shell state machine instead of being masked by
     # an internal retry returning InvalidGroup.NotFound or a later rejection.
@@ -1544,17 +1540,29 @@ cmd_teardown() {
             prior_delete_submitted=1
         fi
         attempt_delete_sg_retrying_throttles() {
-            local t_try=0 t_rc=0
+            local t_try=0 t_rc=0 sg_err=""
             for t_try in 1 2 3 4; do
+                if ! command -v aws >/dev/null 2>&1; then
+                    echo "teardown: error: missing tool: aws" >&2
+                    return 6
+                fi
+                if ! sg_err="$(
+                    umask 0077
+                    mktemp "$state_dir/.sg-del.err.XXXXXX"
+                )"; then
+                    echo "teardown: error: failed to create temp file before deleting security group $sg_id" >&2
+                    return 6
+                fi
                 if [ "$sg_delete_submitted" != "1" ]; then
                     sg_delete_submitted="1"
                     if ! persist_teardown_state; then
                         sg_delete_submitted=""
+                        rm -f "$sg_err"
                         echo "teardown: error: failed to persist state before deleting security group $sg_id" >&2
                         return 6
                     fi
                 fi
-                if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
+                if attempt_delete_sg "$region" "$sg_id" "$sg_err"; then
                     return 0
                 else
                     t_rc=$?

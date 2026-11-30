@@ -3822,4 +3822,139 @@ esac
             .trim(),
         "2"
     );
+
+    // Subcase R: State-file write failure inside attempt_delete_sg_retrying_throttles
+    // (invoked in an `if` condition where bash disables `errexit`). Limit file size to
+    // 24 bytes with SIGXFSZ ignored so the first line (`REGION=us-east-1`) succeeds and
+    // subsequent lines fail with EFBIG. The original state.env bytes must survive intact,
+    // no temporary file may remain, no EC2 delete may be sent, and lifting the limit must
+    // allow the next teardown to delete the group.
+    let srv_r = tmp.path().join("srv_r");
+    let state_r = tmp.path().join("state_r");
+    let log_r = tmp.path().join("log_r");
+    std::fs::create_dir(&srv_r).unwrap();
+    let launch_r = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_r.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "723",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_r.status.success());
+    let td_r_prep = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_r.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
+            ("FAKE_DEL_DENIED", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(!td_r_prep.status.success());
+    assert!(srv_r.join("instance_terminated").exists());
+    assert!(!srv_r.join("sg_deleted").exists());
+
+    let orig_state_bytes = std::fs::read(state_r.join("state.env")).unwrap();
+    std::fs::write(&log_r, "").unwrap();
+    let _ = std::fs::remove_file(srv_r.join("sg_del_calls"));
+
+    let path_with_fake = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let td_r_limited = Command::new("python3")
+        .args([
+            "-c",
+            "import os, resource, signal, sys; \
+             signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
+             resource.setrlimit(resource.RLIMIT_FSIZE, (24, 24)); \
+             os.execvp(sys.argv[1], sys.argv[1:])",
+            "bash",
+            aws_script().to_str().unwrap(),
+            "teardown",
+            "--state-dir",
+            state_r.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ])
+        .env("PATH", &path_with_fake)
+        .env("FAKE_SERVER_DIR", srv_r.to_str().unwrap())
+        .env("FAKE_CALL_LOG", log_r.to_str().unwrap())
+        .env("FAKE_DEL_DENIED", "1")
+        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
+        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0")
+        .output()
+        .expect("spawn python3 RLIMIT_FSIZE wrapper");
+    assert!(
+        !td_r_limited.status.success(),
+        "teardown must fail when state.env persistence fails:\n{}",
+        text(&td_r_limited)
+    );
+    assert_eq!(
+        std::fs::read(state_r.join("state.env")).unwrap(),
+        orig_state_bytes,
+        "partial state.env write must preserve the previous complete state.env byte-for-byte"
+    );
+    assert!(
+        std::fs::read_to_string(&log_r).unwrap().is_empty(),
+        "failed state persistence must abort before calling EC2:\n{}",
+        std::fs::read_to_string(&log_r).unwrap()
+    );
+    assert!(
+        !srv_r.join("sg_del_calls").exists(),
+        "no delete-security-group call may be sent after state persistence failure"
+    );
+    for entry in std::fs::read_dir(&state_r).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".state.env."),
+            "temporary state file should be cleaned up on write failure: {name:?}"
+        );
+    }
+
+    let td_r_recover = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_r.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_r.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_r.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_r_recover.status.success(),
+        "after lifting write limit and denial, teardown must still delete the SG:\n{}",
+        text(&td_r_recover)
+    );
+    assert!(srv_r.join("sg_deleted").exists());
 }

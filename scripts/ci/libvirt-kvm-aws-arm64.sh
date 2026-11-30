@@ -163,17 +163,22 @@ emit_kv() {
 write_state_env() {
     local state_dir="$1"
     shift
-    local tmp
+    local tmp=""
     tmp="$(
         umask 0077
         mktemp "$state_dir/.state.env.XXXXXX"
-    )"
+    )" || return 1
     local pair
     for pair in "$@"; do
-        printf '%s\n' "$pair" >>"$tmp"
+        if ! printf '%s\n' "$pair" >>"$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
     done
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$state_dir/state.env"
+    if ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$state_dir/state.env"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 read_state_key() {
@@ -1333,11 +1338,14 @@ terminate_and_wait_instances() {
 # Attempt to delete an ephemeral security group once.
 # Returns: 0 (confirmed deleted), 2 (DependencyViolation), 3 (InvalidGroup.NotFound),
 #          4 (definitive rejection; group not deleted), 5 (explicit throttle; retryable),
-#          1 (ambiguous/5xx/transport error).
+#          6 (local state/temp error before calling EC2), 1 (ambiguous/5xx/transport error).
 attempt_delete_sg() {
     local region="$1" sg_id="$2" state_dir="$3"
     local sg_err="" err_text=""
-    sg_err="$(mktemp "$state_dir/.sg-del.err.XXXXXX")"
+    if ! sg_err="$(mktemp "$state_dir/.sg-del.err.XXXXXX")"; then
+        echo "teardown: error: failed to create temp file before deleting security group $sg_id" >&2
+        return 6
+    fi
     # Disable AWS CLI internal retries so a dropped DeleteSecurityGroup reply
     # surfaces directly to the shell state machine instead of being masked by
     # an internal retry returning InvalidGroup.NotFound or a later rejection.
@@ -1540,7 +1548,11 @@ cmd_teardown() {
             for t_try in 1 2 3 4; do
                 if [ "$sg_delete_submitted" != "1" ]; then
                     sg_delete_submitted="1"
-                    persist_teardown_state
+                    if ! persist_teardown_state; then
+                        sg_delete_submitted=""
+                        echo "teardown: error: failed to persist state before deleting security group $sg_id" >&2
+                        return 6
+                    fi
                 fi
                 if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
                     return 0
@@ -1552,7 +1564,10 @@ cmd_teardown() {
                 fi
                 if [ "$prior_delete_submitted" -eq 0 ]; then
                     sg_delete_submitted=""
-                    persist_teardown_state
+                    if ! persist_teardown_state; then
+                        echo "teardown: error: failed to persist state after throttled delete of $sg_id" >&2
+                        return 6
+                    fi
                 fi
                 if [ "$t_try" -lt 4 ]; then
                     echo "security group $sg_id delete throttled (attempt $t_try/4); retrying with backoff..." >&2
@@ -1572,6 +1587,9 @@ cmd_teardown() {
                 break
             else
                 del_rc=$?
+            fi
+            if [ "$del_rc" -eq 6 ]; then
+                break
             fi
             if [ "$del_rc" -eq 3 ]; then
                 if [ "$sg_observed" = "1" ] && [ "$prior_delete_submitted" -eq 1 ]; then

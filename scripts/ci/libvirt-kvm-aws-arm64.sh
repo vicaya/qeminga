@@ -693,16 +693,18 @@ cmd_launch() {
 
     local res_name="qeminga-kvm-arm64-${run_id}-${attempt}"
     local sg_tags="ResourceType=security-group,Tags=[{Key=Name,Value=${res_name}},{Key=qeminga-managed,Value=true},{Key=qeminga-workflow,Value=libvirt-kvm-aws-arm64},{Key=qeminga-run-id,Value=${run_id}},{Key=qeminga-run-attempt,Value=${attempt}}]"
+    local -a base_state=(
+        "REGION=$region"
+        "VPC_ID=$vpc_id"
+        "SG_NAME=$res_name"
+        "AMI_ID=$resolved_ami"
+        "RUN_ID=$run_id"
+        "RUN_ATTEMPT=$attempt"
+    )
 
     # Persist region, VPC, and deterministic SG name BEFORE submission so teardown
     # can reconcile and delete the SG even if the CreateSecurityGroup reply is lost.
-    write_state_env "$state_dir" \
-        "REGION=$region" \
-        "VPC_ID=$vpc_id" \
-        "SG_NAME=$res_name" \
-        "AMI_ID=$resolved_ami" \
-        "RUN_ID=$run_id" \
-        "RUN_ATTEMPT=$attempt"
+    write_state_env "$state_dir" "${base_state[@]}"
 
     say "creating ephemeral security group $res_name in $vpc_id"
     local sg_id=""
@@ -717,14 +719,8 @@ cmd_launch() {
     [[ "$sg_id" =~ ^sg-[0-9a-f]{8,17}$ ]] || die "unexpected security group ID '$sg_id'"
 
     # Persist SG_ID immediately so teardown always deletes it on any subsequent failure.
-    write_state_env "$state_dir" \
-        "REGION=$region" \
-        "VPC_ID=$vpc_id" \
-        "SG_NAME=$res_name" \
-        "SG_ID=$sg_id" \
-        "AMI_ID=$resolved_ami" \
-        "RUN_ID=$run_id" \
-        "RUN_ATTEMPT=$attempt"
+    base_state+=("SG_ID=$sg_id")
+    write_state_env "$state_dir" "${base_state[@]}"
 
     aws ec2 authorize-security-group-ingress \
         --region "$region" \
@@ -787,15 +783,7 @@ cmd_launch() {
             fi
             # Persist pending client token(s) BEFORE submission so teardown can
             # reconcile and terminate any accepted instance if the CLI reply is lost.
-            write_state_env "$state_dir" \
-                "REGION=$region" \
-                "VPC_ID=$vpc_id" \
-                "SG_NAME=$res_name" \
-                "SG_ID=$sg_id" \
-                "AMI_ID=$resolved_ami" \
-                "RUN_ID=$run_id" \
-                "RUN_ATTEMPT=$attempt" \
-                "CLIENT_TOKENS=$attempted_tokens"
+            write_state_env "$state_dir" "${base_state[@]}" "CLIENT_TOKENS=$attempted_tokens"
 
             say "requesting Spot $itype in $s_az ($s_id)"
             launch_err="$(mktemp "$state_dir/.run-instances.err.XXXXXX")"
@@ -824,19 +812,14 @@ cmd_launch() {
                 launched_subnet="$s_id"
                 launched_az="$s_az"
                 # Persist INSTANCE_ID immediately before any wait.
-                write_state_env "$state_dir" \
-                    "REGION=$region" \
-                    "VPC_ID=$vpc_id" \
-                    "SG_NAME=$res_name" \
-                    "SG_ID=$sg_id" \
-                    "AMI_ID=$resolved_ami" \
-                    "RUN_ID=$run_id" \
-                    "RUN_ATTEMPT=$attempt" \
-                    "CLIENT_TOKENS=$attempted_tokens" \
-                    "INSTANCE_ID=$instance_id" \
-                    "INSTANCE_TYPE=$launched_type" \
-                    "SUBNET_ID=$launched_subnet" \
+                base_state+=(
+                    "CLIENT_TOKENS=$attempted_tokens"
+                    "INSTANCE_ID=$instance_id"
+                    "INSTANCE_TYPE=$launched_type"
+                    "SUBNET_ID=$launched_subnet"
                     "AZ=$launched_az"
+                )
+                write_state_env "$state_dir" "${base_state[@]}"
                 break 2
             else
                 local err_text=""
@@ -871,20 +854,7 @@ cmd_launch() {
     check_ipv4 "$public_ip" || die "instance $instance_id has no valid public IPv4 (got '$public_ip')"
     echo "instance $instance_id public IPv4: $public_ip"
 
-    write_state_env "$state_dir" \
-        "REGION=$region" \
-        "VPC_ID=$vpc_id" \
-        "SG_NAME=$res_name" \
-        "SG_ID=$sg_id" \
-        "AMI_ID=$resolved_ami" \
-        "RUN_ID=$run_id" \
-        "RUN_ATTEMPT=$attempt" \
-        "CLIENT_TOKENS=$attempted_tokens" \
-        "INSTANCE_ID=$instance_id" \
-        "INSTANCE_TYPE=$launched_type" \
-        "SUBNET_ID=$launched_subnet" \
-        "AZ=$launched_az" \
-        "PUBLIC_IP=$public_ip"
+    write_state_env "$state_dir" "${base_state[@]}" "PUBLIC_IP=$public_ip"
 
     local host_pub=""
     host_pub="$(cat "$state_dir/host_ed25519.pub")"
@@ -1224,6 +1194,93 @@ exit \"\$rc\""
 
 # ---- teardown -------------------------------------------------------------
 
+reconcile_instances_for_tokens() {
+    local region="$1" client_tokens="$2" max_attempts="$3" sleep_secs="$4"
+    local attempt last_ok=0 raw="" line=""
+    local -a ids=()
+    for attempt in $(seq 1 "$max_attempts"); do
+        if raw="$(aws ec2 describe-instances \
+            --region "$region" \
+            --filters \
+                "Name=client-token,Values=$client_tokens" \
+                "Name=tag:qeminga-managed,Values=true" \
+                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output text)"; then
+            last_ok=1
+            ids=()
+            while IFS= read -r line; do
+                [ -n "$line" ] && [ "$line" != "None" ] || continue
+                [[ "$line" =~ ^i-[0-9a-f]{8,17}$ ]] \
+                    || die "unexpected reconciled EC2 instance ID '$line'"
+                ids+=("$line")
+            done < <(tr '[:space:]' '\n' <<<"$raw")
+            if [ "${#ids[@]}" -gt 0 ]; then
+                printf '%s\n' "${ids[@]}"
+                return 0
+            fi
+        else
+            last_ok=0
+            echo "teardown: warning: describe-instances attempt $attempt/$max_attempts failed for client token(s) $client_tokens" >&2
+        fi
+        if [ "$attempt" -lt "$max_attempts" ] && [ "$sleep_secs" -gt 0 ]; then
+            sleep "$sleep_secs"
+        fi
+    done
+    [ "$last_ok" -eq 1 ]
+}
+
+reconcile_sg_by_name() {
+    local region="$1" vpc_id="$2" sg_name="$3" max_attempts="$4" sleep_secs="$5"
+    local attempt last_ok=0 found_sg=""
+    for attempt in $(seq 1 "$max_attempts"); do
+        if found_sg="$(aws ec2 describe-security-groups \
+            --region "$region" \
+            --filters \
+                "Name=vpc-id,Values=$vpc_id" \
+                "Name=group-name,Values=$sg_name" \
+                "Name=tag:qeminga-managed,Values=true" \
+                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
+            --query 'SecurityGroups[0].GroupId' \
+            --output text)"; then
+            last_ok=1
+            found_sg="$(printf '%s' "$found_sg" | tr -d '[:space:]')"
+            if [ -n "$found_sg" ] && [ "$found_sg" != "None" ]; then
+                [[ "$found_sg" =~ ^sg-[0-9a-f]{8,17}$ ]] \
+                    || die "unexpected reconciled security group ID '$found_sg'"
+                printf '%s\n' "$found_sg"
+                return 0
+            fi
+        else
+            last_ok=0
+            echo "teardown: warning: describe-security-groups attempt $attempt/$max_attempts failed for $sg_name in $vpc_id" >&2
+        fi
+        if [ "$attempt" -lt "$max_attempts" ] && [ "$sleep_secs" -gt 0 ]; then
+            sleep "$sleep_secs"
+        fi
+    done
+    [ "$last_ok" -eq 1 ]
+}
+
+terminate_and_wait_instances() {
+    local region="$1"
+    shift
+    local -a ids=("$@")
+    [ "${#ids[@]}" -gt 0 ] || return 0
+    say "terminating EC2 Spot instance(s) ${ids[*]} in $region"
+    if aws ec2 terminate-instances --region "$region" --instance-ids "${ids[@]}" >/dev/null; then
+        say "waiting for ${ids[*]} to terminate"
+        if ! aws ec2 wait instance-terminated --region "$region" --instance-ids "${ids[@]}"; then
+            echo "teardown: warning: wait instance-terminated failed for ${ids[*]}" >&2
+            return 1
+        fi
+    else
+        echo "teardown: error: terminate-instances failed for ${ids[*]}" >&2
+        return 1
+    fi
+}
+
 cmd_teardown() {
     local state_dir="" region_arg=""
     while [ $# -gt 0 ]; do
@@ -1253,6 +1310,9 @@ cmd_teardown() {
     sg_id="$(read_state_key "$state_file" "SG_ID")"
     client_tokens="$(read_state_key "$state_file" "CLIENT_TOKENS")"
 
+    local reconcile_sleep="${QEMINGA_AWS_RECONCILE_SLEEP_SECS:-5}"
+    check_number QEMINGA_AWS_RECONCILE_SLEEP_SECS "$reconcile_sleep"
+
     local rc=0
     local -a instance_ids=()
     if [ -n "$instance_id" ]; then
@@ -1262,23 +1322,11 @@ cmd_teardown() {
         [ -n "$region" ] || die "cannot reconcile pending client token(s) without REGION"
         check_client_tokens "$client_tokens"
         say "reconciling any EC2 instance created for pending client token(s) $client_tokens in $region"
-        local found_instances=""
-        if found_instances="$(aws ec2 describe-instances \
-            --region "$region" \
-            --filters \
-                "Name=client-token,Values=$client_tokens" \
-                "Name=tag:qeminga-managed,Values=true" \
-                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
-                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-            --query 'Reservations[].Instances[].InstanceId' \
-            --output text)"; then
-            local iid=""
-            for iid in $found_instances; do
-                [ "$iid" = "None" ] && continue
-                [[ "$iid" =~ ^i-[0-9a-f]{8,17}$ ]] \
-                    || die "unexpected reconciled EC2 instance ID '$iid'"
-                instance_ids+=("$iid")
-            done
+        local found_instances="" iid=""
+        if found_instances="$(reconcile_instances_for_tokens "$region" "$client_tokens" 4 "$reconcile_sleep")"; then
+            while IFS= read -r iid; do
+                [ -n "$iid" ] && instance_ids+=("$iid")
+            done <<<"$found_instances"
         else
             echo "teardown: error: describe-instances failed while reconciling pending client token(s) $client_tokens" >&2
             rc=1
@@ -1287,15 +1335,7 @@ cmd_teardown() {
 
     if [ "${#instance_ids[@]}" -gt 0 ]; then
         [ -n "$region" ] || die "cannot terminate EC2 instance(s) without REGION"
-        say "terminating EC2 Spot instance(s) ${instance_ids[*]} in $region"
-        if aws ec2 terminate-instances --region "$region" --instance-ids "${instance_ids[@]}" >/dev/null; then
-            say "waiting for ${instance_ids[*]} to terminate"
-            if ! aws ec2 wait instance-terminated --region "$region" --instance-ids "${instance_ids[@]}"; then
-                echo "teardown: warning: wait instance-terminated failed for ${instance_ids[*]}" >&2
-                rc=1
-            fi
-        else
-            echo "teardown: error: terminate-instances failed for ${instance_ids[*]}" >&2
+        if ! terminate_and_wait_instances "$region" "${instance_ids[@]}"; then
             rc=1
         fi
     fi
@@ -1306,21 +1346,8 @@ cmd_teardown() {
         check_sg_name "$sg_name"
         say "reconciling ephemeral security group $sg_name in $vpc_id ($region)"
         local found_sg=""
-        if found_sg="$(aws ec2 describe-security-groups \
-            --region "$region" \
-            --filters \
-                "Name=vpc-id,Values=$vpc_id" \
-                "Name=group-name,Values=$sg_name" \
-                "Name=tag:qeminga-managed,Values=true" \
-                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
-            --query 'SecurityGroups[0].GroupId' \
-            --output text)"; then
-            found_sg="$(printf '%s' "$found_sg" | tr -d '[:space:]')"
-            if [ -n "$found_sg" ] && [ "$found_sg" != "None" ]; then
-                [[ "$found_sg" =~ ^sg-[0-9a-f]{8,17}$ ]] \
-                    || die "unexpected reconciled security group ID '$found_sg'"
-                sg_id="$found_sg"
-            fi
+        if found_sg="$(reconcile_sg_by_name "$region" "$vpc_id" "$sg_name" 4 "$reconcile_sleep")"; then
+            [ -n "$found_sg" ] && sg_id="$found_sg"
         else
             echo "teardown: error: describe-security-groups failed while reconciling $sg_name in $vpc_id" >&2
             rc=1
@@ -1351,6 +1378,24 @@ cmd_teardown() {
                     ;;
                 *DependencyViolation*)
                     echo "security group $sg_id still attached (attempt $attempt/12); retrying..." >&2
+                    if [ -z "$instance_id" ] && [ -n "$client_tokens" ]; then
+                        check_client_tokens "$client_tokens"
+                        local refreshed="" riid=""
+                        local -a refresh_ids=()
+                        if refreshed="$(reconcile_instances_for_tokens "$region" "$client_tokens" 1 0)"; then
+                            while IFS= read -r riid; do
+                                [ -n "$riid" ] && refresh_ids+=("$riid")
+                            done <<<"$refreshed"
+                            if [ "${#refresh_ids[@]}" -gt 0 ]; then
+                                if ! terminate_and_wait_instances "$region" "${refresh_ids[@]}"; then
+                                    rc=1
+                                fi
+                                continue
+                            fi
+                        else
+                            rc=1
+                        fi
+                    fi
                     [ "$sleep_secs" -eq 0 ] || sleep "$sleep_secs"
                     ;;
                 *)

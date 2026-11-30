@@ -959,9 +959,12 @@ open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
     std::fs::set_permissions(&bootstrap_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Case 1: Both systemd-run and shutdown fail -> bootstrap MUST exit non-zero before apt-get.
+    // All host-mutating commands (apt-get, groupadd, usermod, chmod) are stubbed to exit non-zero
+    // and record a canary so even a regression run as root can never mutate the host machine.
     let bin_both_fail = tmp.path().join("bin_timer_fail");
     std::fs::create_dir(&bin_both_fail).unwrap();
     let apt_canary = tmp.path().join("apt_reached_fail");
+    let host_mut_canary = tmp.path().join("host_mut_reached_fail");
     write_executable(
         &bin_both_fail.join("systemd-run"),
         "#!/usr/bin/env bash\nexit 1\n",
@@ -975,12 +978,25 @@ open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
         "#!/usr/bin/env bash\nexit 0\n",
     );
     write_executable(
+        &bin_both_fail.join("sleep"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    write_executable(
         &bin_both_fail.join("apt-get"),
         &format!(
-            "#!/usr/bin/env bash\ntouch '{}'\nexit 0\n",
+            "#!/usr/bin/env bash\ntouch '{}'\nexit 42\n",
             apt_canary.display()
         ),
     );
+    for cmd_name in ["groupadd", "usermod", "chmod"] {
+        write_executable(
+            &bin_both_fail.join(cmd_name),
+            &format!(
+                "#!/usr/bin/env bash\necho '{cmd_name}' >> '{}'\nexit 43\n",
+                host_mut_canary.display()
+            ),
+        );
+    }
     let mut cmd = Command::new("bash");
     cmd.arg(&bootstrap_path).env(
         "PATH",
@@ -1000,12 +1016,17 @@ open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
         !apt_canary.exists(),
         "bootstrap must abort before apt-get when self-termination timer cannot be armed"
     );
+    assert!(
+        !host_mut_canary.exists(),
+        "bootstrap must never invoke host account/permission commands after timer failure"
+    );
 
     // Case 2: systemd-run fails, shutdown succeeds -> bootstrap proceeds past the timer check.
     let bin_fallback = tmp.path().join("bin_timer_fallback");
     std::fs::create_dir(&bin_fallback).unwrap();
     let shutdown_log = tmp.path().join("shutdown.log");
     let apt_reached_fallback = tmp.path().join("apt_reached_fallback");
+    let host_mut_fallback = tmp.path().join("host_mut_reached_fallback");
     write_executable(
         &bin_fallback.join("systemd-run"),
         "#!/usr/bin/env bash\nexit 1\n",
@@ -1029,6 +1050,15 @@ open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
             apt_reached_fallback.display()
         ),
     );
+    for cmd_name in ["groupadd", "usermod", "chmod"] {
+        write_executable(
+            &bin_fallback.join(cmd_name),
+            &format!(
+                "#!/usr/bin/env bash\necho '{cmd_name}' >> '{}'\nexit 43\n",
+                host_mut_fallback.display()
+            ),
+        );
+    }
     let mut cmd2 = Command::new("bash");
     cmd2.arg(&bootstrap_path).env(
         "PATH",
@@ -1042,6 +1072,10 @@ open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
     assert!(
         apt_reached_fallback.exists(),
         "bootstrap should proceed past timer setup when shutdown fallback succeeds"
+    );
+    assert!(
+        !host_mut_fallback.exists(),
+        "stubbed apt-get failure must stop before account/permission commands"
     );
     assert_eq!(
         std::fs::read_to_string(&shutdown_log).unwrap().trim(),
@@ -1948,6 +1982,15 @@ case "$args" in
         if [ -f "$FAKE_SERVER_DIR/instance" ] && [ ! -f "$FAKE_SERVER_DIR/instance_terminated" ]; then
             [[ "$args" == *"Name=tag:qeminga-managed,Values=true"* ]] || { echo "missing managed tag filter" >&2; exit 1; }
             [[ "$args" == *"Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64"* ]] || { echo "missing workflow tag filter" >&2; exit 1; }
+            n=0
+            [ -f "$FAKE_SERVER_DIR/inst_desc_calls" ] && n="$(cat "$FAKE_SERVER_DIR/inst_desc_calls")"
+            n=$((n + 1))
+            echo "$n" > "$FAKE_SERVER_DIR/inst_desc_calls"
+            delay="${FAKE_INST_DELAY:-0}"
+            if [ "$n" -le "$delay" ]; then
+                echo ""
+                exit 0
+            fi
             IFS=$'\t' read -r stored_tok stored_id < "$FAKE_SERVER_DIR/instance"
             if [[ "$args" == *"Name=client-token,Values="*"${stored_tok}"* ]]; then
                 echo "$stored_id"
@@ -1966,6 +2009,15 @@ case "$args" in
             [[ "$args" == *"Name=group-name,Values=qeminga-kvm-arm64-"* ]] || { echo "missing group-name filter" >&2; exit 1; }
             [[ "$args" == *"Name=tag:qeminga-managed,Values=true"* ]] || { echo "missing managed tag filter" >&2; exit 1; }
             [[ "$args" == *"Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64"* ]] || { echo "missing workflow tag filter" >&2; exit 1; }
+            n=0
+            [ -f "$FAKE_SERVER_DIR/sg_desc_calls" ] && n="$(cat "$FAKE_SERVER_DIR/sg_desc_calls")"
+            n=$((n + 1))
+            echo "$n" > "$FAKE_SERVER_DIR/sg_desc_calls"
+            delay="${FAKE_SG_DELAY:-0}"
+            if [ "$n" -le "$delay" ]; then
+                echo "None"
+                exit 0
+            fi
             cat "$FAKE_SERVER_DIR/sg_id"
             exit 0
         fi
@@ -2044,6 +2096,7 @@ esac
             ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
             ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
             ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
         ],
         Some(&bin),
     );
@@ -2121,6 +2174,7 @@ esac
             ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
             ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
             ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
         ],
         Some(&bin),
     );
@@ -2181,6 +2235,7 @@ esac
             ("FAKE_SERVER_DIR", srv_c.to_str().unwrap()),
             ("FAKE_CALL_LOG", log_c.to_str().unwrap()),
             ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
         ],
         Some(&bin),
     );
@@ -2206,11 +2261,195 @@ esac
             ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
             ("FAKE_DESCRIBE_FAIL", "instances"),
             ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
         ],
         Some(&bin),
     );
     assert!(
         !td_err.status.success(),
         "teardown must fail non-zero when instance reconciliation describe fails"
+    );
+
+    // Subcase E: Eventual consistency on lost CreateSecurityGroup reply — first
+    // describe-security-groups returns empty ("None"), second returns sg-02222222222222222.
+    let srv_e = tmp.path().join("srv_e");
+    let state_e = tmp.path().join("state_e");
+    let log_e = tmp.path().join("log_e");
+    std::fs::create_dir(&srv_e).unwrap();
+    let launch_e = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_e.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "704",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_e.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_e.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_e.status.success());
+    let td_e = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_e.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_e.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_e.to_str().unwrap()),
+            ("FAKE_SG_DELAY", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_e.status.success(),
+        "teardown must retry SG discovery after initial empty describe:\n{}",
+        text(&td_e)
+    );
+    assert!(
+        srv_e.join("sg_deleted").exists(),
+        "delayed SG must be discovered and deleted in a single teardown"
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv_e.join("sg_desc_calls"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+
+    // Subcase F: Eventual consistency on lost RunInstances reply — first describe-instances
+    // returns empty, second returns i-09999999999999999.
+    let srv_f = tmp.path().join("srv_f");
+    let state_f = tmp.path().join("state_f");
+    let log_f = tmp.path().join("log_f");
+    std::fs::create_dir(&srv_f).unwrap();
+    let launch_f = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_f.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "705",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_f.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_f.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_f.status.success());
+    let td_f = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_f.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_f.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_f.to_str().unwrap()),
+            ("FAKE_INST_DELAY", "1"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_f.status.success(),
+        "teardown must retry instance discovery after initial empty describe:\n{}",
+        text(&td_f)
+    );
+    assert!(srv_f.join("instance_terminated").exists());
+    assert!(srv_f.join("sg_deleted").exists());
+    assert_eq!(
+        std::fs::read_to_string(srv_f.join("inst_desc_calls"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+
+    // Subcase G: Extreme propagation lag — instance stays hidden for all 4 initial
+    // describe-instances attempts, then becomes visible once delete-security-group hits
+    // DependencyViolation; teardown must refresh instance discovery, terminate it, and delete SG.
+    let srv_g = tmp.path().join("srv_g");
+    let state_g = tmp.path().join("state_g");
+    let log_g = tmp.path().join("log_g");
+    std::fs::create_dir(&srv_g).unwrap();
+    let launch_g = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_g.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "706",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_g.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_g.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_g.status.success());
+    let td_g = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_g.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_g.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_g.to_str().unwrap()),
+            ("FAKE_INST_DELAY", "4"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_g.status.success(),
+        "teardown must re-discover and terminate attached instance on DependencyViolation:\n{}",
+        text(&td_g)
+    );
+    assert!(srv_g.join("instance_terminated").exists());
+    assert!(srv_g.join("sg_deleted").exists());
+    let inst_calls: u32 = std::fs::read_to_string(srv_g.join("inst_desc_calls"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        inst_calls >= 5,
+        "expected refresh describe-instances after initial 4 attempts on DependencyViolation, got {inst_calls}"
     );
 }

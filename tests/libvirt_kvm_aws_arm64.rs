@@ -2170,46 +2170,28 @@ impl ReconcileFixture {
         )
     }
 
-    fn teardown(&self, extra_env: &[(&str, &str)]) -> Output {
-        let srv = self.server.to_str().unwrap();
-        let log = self.log.to_str().unwrap();
-        let mut env = vec![
-            ("FAKE_SERVER_DIR", srv),
-            ("FAKE_CALL_LOG", log),
-            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
-            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
-        ];
-        env.extend_from_slice(extra_env);
-        run_aws_script(
-            &[
-                "teardown",
-                "--state-dir",
-                self.state.to_str().unwrap(),
-                "--region",
-                "us-east-1",
-            ],
-            &env,
-            Some(&self.bin),
-        )
+    fn teardown_args(&self) -> [&str; 5] {
+        [
+            "teardown",
+            "--state-dir",
+            self.state.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ]
     }
 
-    fn teardown_with_extra_bin(&self, extra_bin: &Path, extra_env: &[(&str, &str)]) -> Output {
-        let path = format!(
-            "{}:{}:{}",
-            extra_bin.display(),
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut cmd = Command::new("bash");
-        cmd.arg(aws_script())
-            .args([
-                "teardown",
-                "--state-dir",
-                self.state.to_str().unwrap(),
-                "--region",
-                "us-east-1",
-            ])
-            .env("PATH", path)
+    fn apply_teardown_env(
+        &self,
+        cmd: &mut Command,
+        extra_bin: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) {
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let path = match extra_bin {
+            Some(bin) => format!("{}:{}:{base_path}", bin.display(), self.bin.display()),
+            None => format!("{}:{base_path}", self.bin.display()),
+        };
+        cmd.env("PATH", path)
             .env("FAKE_SERVER_DIR", &self.server)
             .env("FAKE_CALL_LOG", &self.log)
             .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
@@ -2217,15 +2199,23 @@ impl ReconcileFixture {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+    }
+
+    fn teardown(&self, extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new("bash");
+        cmd.arg(aws_script()).args(self.teardown_args());
+        self.apply_teardown_env(&mut cmd, None, extra_env);
+        cmd.output().expect("run teardown")
+    }
+
+    fn teardown_with_extra_bin(&self, extra_bin: &Path, extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new("bash");
+        cmd.arg(aws_script()).args(self.teardown_args());
+        self.apply_teardown_env(&mut cmd, Some(extra_bin), extra_env);
         cmd.output().expect("run teardown with extra bin dir")
     }
 
     fn teardown_with_fsize_limit(&self, limit_bytes: u64, extra_env: &[(&str, &str)]) -> Output {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
         let wrapper = format!(
             "import os, resource, signal, sys; \
              signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
@@ -2233,25 +2223,10 @@ impl ReconcileFixture {
              os.execvp(sys.argv[1], sys.argv[1:])"
         );
         let mut cmd = Command::new("python3");
-        cmd.args([
-            "-c",
-            &wrapper,
-            "bash",
-            aws_script().to_str().unwrap(),
-            "teardown",
-            "--state-dir",
-            self.state.to_str().unwrap(),
-            "--region",
-            "us-east-1",
-        ])
-        .env("PATH", path)
-        .env("FAKE_SERVER_DIR", &self.server)
-        .env("FAKE_CALL_LOG", &self.log)
-        .env("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0")
-        .env("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0");
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        cmd.args(["-c", &wrapper, "bash"])
+            .arg(aws_script())
+            .args(self.teardown_args());
+        self.apply_teardown_env(&mut cmd, None, extra_env);
         cmd.output().expect("spawn python3 RLIMIT_FSIZE wrapper")
     }
 
@@ -2584,6 +2559,11 @@ fn aws_arm64_reconcile_fresh_sg_persistent_not_found_fails_closed_then_deletes()
     let td2 = fx.teardown(&[("FAKE_DEL_NOT_FOUND", "4")]);
     assert!(td2.status.success(), "{}", text(&td2));
     assert!(fx.server_flag("sg_deleted"));
+    assert_eq!(
+        fx.state_kv().get("SG_OBSERVED"),
+        None,
+        "successful deletion of an unobserved fresh SG must not record SG_OBSERVED"
+    );
 }
 
 #[test]

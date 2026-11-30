@@ -6414,6 +6414,7 @@ fn kvm_lane_builds_on_hosted_runner_and_tests_unprivileged_on_self_hosted_kvm_ru
             ".github/workflows/libvirt-kvm.yml",
             ".github/workflows/libvirt-kvm-lane.yml",
             ".github/workflows/libvirt-kvm-hosted.yml",
+            ".github/workflows/libvirt-kvm-aws-arm64.yml",
         ] {
             let path = root().join(rel);
             let out = Command::new("ruby")

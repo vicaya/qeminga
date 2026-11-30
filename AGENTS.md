@@ -100,10 +100,16 @@ companion `workflow_dispatch`-only workflow
 under real KVM on self-hosted `x86_64` and `aarch64` runners
 provisioned with `scripts/setup-kvm-runner.sh` (unprivileged
 `qemu:///session`, zero `sudo`, hardened systemd sandbox and pre-job
-allowlist hook). None of those workflows is part of the local checks
-above; recipes for running them locally and donating a KVM runner are
-in `docs/testing.md`, and `tests/libvirt_tcg_smoke.rs`,
-`tests/libvirt_kvm.rs`, and `tests/kvm_runner_setup.rs` (part of
+allowlist hook). A nightly AWS EC2 arm64 Spot KVM workflow
+(`.github/workflows/libvirt-kvm-aws-arm64.yml`, driven by
+`scripts/ci/libvirt-kvm-aws-arm64.sh`) exercises the `aarch64` release
+candidate on an ephemeral AWS EC2 arm64 Spot instance via OIDC assume-role
+when `AWS_KVM_ARM64_ROLE_ARN` is configured and `main` has new non-docs
+changes (skipping cleanly when credentials are not configured). None of those
+workflows is part of the local checks above; recipes for running them locally,
+configuring AWS OIDC, and donating a KVM runner are in `docs/testing.md`, and
+`tests/libvirt_tcg_smoke.rs`, `tests/libvirt_kvm.rs`,
+`tests/libvirt_kvm_aws_arm64.rs`, and `tests/kvm_runner_setup.rs` (part of
 `cargo test`) cover their scripts and workflow shapes.
 
 ## Code rules

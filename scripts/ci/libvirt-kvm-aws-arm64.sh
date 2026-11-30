@@ -744,6 +744,9 @@ cmd_launch() {
         --cidr "${runner_ip}/32" >/dev/null \
         || die "failed to authorize SSH from ${runner_ip}/32 on $sg_id"
 
+    base_state+=("SG_OBSERVED=1")
+    write_state_env "$state_dir" "${base_state[@]}"
+
     local market_opts=""
     if [ -n "$spot_max_price" ]; then
         market_opts="$(jq -nc --arg mp "$spot_max_price" \
@@ -1283,6 +1286,32 @@ reconcile_sg_by_name() {
     [ "$last_ok" -eq 1 ]
 }
 
+# Confirm a previously observed security group is absent by ID across bounded
+# backed-off DescribeSecurityGroups probes.
+# Returns: 0 (confirmed absent on every probe), 2 (still present), 1 (API error).
+confirm_sg_absent_by_id() {
+    local region="$1" sg_id="$2" checks="$3" sleep_secs="$4"
+    local attempt found_sg=""
+    for attempt in $(seq 1 "$checks"); do
+        if [ "$sleep_secs" -gt 0 ]; then
+            sleep "$sleep_secs"
+        fi
+        if ! found_sg="$(aws ec2 describe-security-groups \
+            --region "$region" \
+            --filters "Name=group-id,Values=$sg_id" \
+            --query 'SecurityGroups[0].GroupId' \
+            --output text)"; then
+            echo "teardown: warning: describe-security-groups absence check $attempt/$checks failed for $sg_id" >&2
+            return 1
+        fi
+        found_sg="$(printf '%s' "$found_sg" | tr -d '[:space:]')"
+        if [ -n "$found_sg" ] && [ "$found_sg" != "None" ]; then
+            return 2
+        fi
+    done
+    return 0
+}
+
 terminate_and_wait_instances() {
     local region="$1"
     shift
@@ -1360,7 +1389,8 @@ cmd_teardown() {
     fi
 
     local region="" vpc_id="" sg_name="" ami_id="" run_id="" run_attempt=""
-    local sg_id="" sg_create_state="" client_tokens="" run_state=""
+    local sg_id="" sg_create_state="" sg_observed="" sg_delete_submitted=""
+    local client_tokens="" run_state=""
     local instance_id="" instance_type="" subnet_id="" az="" public_ip=""
     region="$(read_state_key "$state_file" "REGION")"
     [ -n "$region" ] || region="$region_arg"
@@ -1372,6 +1402,8 @@ cmd_teardown() {
     run_attempt="$(read_state_key "$state_file" "RUN_ATTEMPT")"
     sg_id="$(read_state_key "$state_file" "SG_ID")"
     sg_create_state="$(read_state_key "$state_file" "SG_CREATE_STATE")"
+    sg_observed="$(read_state_key "$state_file" "SG_OBSERVED")"
+    sg_delete_submitted="$(read_state_key "$state_file" "SG_DELETE_SUBMITTED")"
     client_tokens="$(read_state_key "$state_file" "CLIENT_TOKENS")"
     run_state="$(read_state_key "$state_file" "RUN_STATE")"
     instance_id="$(read_state_key "$state_file" "INSTANCE_ID")"
@@ -1390,6 +1422,8 @@ cmd_teardown() {
             "RUN_ATTEMPT=$run_attempt" \
             "SG_ID=$sg_id" \
             "SG_CREATE_STATE=$sg_create_state" \
+            "SG_OBSERVED=$sg_observed" \
+            "SG_DELETE_SUBMITTED=$sg_delete_submitted" \
             "CLIENT_TOKENS=$client_tokens" \
             "RUN_STATE=$run_state" \
             "INSTANCE_ID=$instance_id" \
@@ -1424,7 +1458,9 @@ cmd_teardown() {
                     fi
                 done <<<"$found_instances"
                 if [ "${#instance_ids[@]}" -gt 0 ]; then
-                    instance_id="${instance_ids[0]}"
+                    if [ "${#instance_ids[@]}" -eq 1 ]; then
+                        instance_id="${instance_ids[0]}"
+                    fi
                     run_state="created"
                     persist_teardown_state
                 fi
@@ -1459,6 +1495,7 @@ cmd_teardown() {
             if [ -n "$found_sg" ]; then
                 sg_id="$found_sg"
                 sg_create_state="created"
+                sg_observed="1"
                 persist_teardown_state
             elif [ "$sg_create_state" != "rejected" ]; then
                 echo "teardown: incomplete cleanup: CreateSecurityGroup outcome was unconfirmed and security group '$sg_name' in VPC '$vpc_id' ($region) was not visible after $sg_attempts lookup attempts; verify and delete manually if it propagates" >&2
@@ -1476,17 +1513,47 @@ cmd_teardown() {
         say "deleting ephemeral security group $sg_id in $region"
         local sleep_secs="${QEMINGA_AWS_SG_DELETE_SLEEP_SECS:-10}"
         check_number QEMINGA_AWS_SG_DELETE_SLEEP_SECS "$sleep_secs"
-        local attempt sg_deleted=0 del_rc=0 not_found_count=0 recovered_after_last=0
+        local attempt sg_deleted=0 del_rc=0 not_found_count=0 recovered_after_last=0 abs_rc=0
+        local prior_delete_submitted=0
+        if [ "$sg_delete_submitted" = "1" ]; then
+            prior_delete_submitted=1
+        fi
         for attempt in $(seq 1 12); do
+            if [ "$sg_delete_submitted" != "1" ]; then
+                sg_delete_submitted="1"
+                persist_teardown_state
+            fi
             if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
                 sg_deleted=1
                 sg_create_state="deleted"
+                sg_delete_submitted=""
                 persist_teardown_state
                 break
             else
                 del_rc=$?
             fi
             if [ "$del_rc" -eq 3 ]; then
+                if [ "$sg_observed" = "1" ] && [ "$prior_delete_submitted" -eq 1 ]; then
+                    if confirm_sg_absent_by_id "$region" "$sg_id" 2 "$reconcile_sleep"; then
+                        sg_deleted=1
+                        sg_create_state="deleted"
+                        sg_delete_submitted=""
+                        persist_teardown_state
+                        break
+                    else
+                        abs_rc=$?
+                    fi
+                    if [ "$abs_rc" -eq 2 ]; then
+                        not_found_count=0
+                        echo "security group $sg_id still present after InvalidGroup.NotFound; retrying deletion..." >&2
+                        [ "$reconcile_sleep" -eq 0 ] || sleep "$reconcile_sleep"
+                        continue
+                    fi
+                    echo "teardown: incomplete cleanup: could not confirm absence of previously observed security group '$sg_id' ($region)" >&2
+                    break
+                fi
+                sg_delete_submitted=""
+                persist_teardown_state
                 not_found_count=$((not_found_count + 1))
                 if [ "$not_found_count" -ge 4 ]; then
                     echo "teardown: incomplete cleanup: security group '$sg_id' (${sg_name:-unknown} in $region) returned InvalidGroup.NotFound across $not_found_count delete attempts without confirmed deletion; verify manually in EC2" >&2
@@ -1497,8 +1564,18 @@ cmd_teardown() {
                 continue
             fi
             if [ "$del_rc" -ne 2 ]; then
+                if [ "$sg_observed" = "1" ] && confirm_sg_absent_by_id "$region" "$sg_id" 2 "$reconcile_sleep"; then
+                    sg_deleted=1
+                    sg_create_state="deleted"
+                    sg_delete_submitted=""
+                    persist_teardown_state
+                fi
                 break
             fi
+            prior_delete_submitted=0
+            sg_observed="1"
+            sg_delete_submitted=""
+            persist_teardown_state
             not_found_count=0
             echo "security group $sg_id still attached (attempt $attempt/12); retrying..." >&2
             if [ "$run_state" != "terminated" ] && [ -z "$instance_id" ] && [ -n "$client_tokens" ]; then
@@ -1512,7 +1589,9 @@ cmd_teardown() {
                         fi
                     done <<<"$refreshed"
                     if [ "${#refresh_ids[@]}" -gt 0 ]; then
-                        instance_id="${refresh_ids[0]}"
+                        if [ "${#refresh_ids[@]}" -eq 1 ]; then
+                            instance_id="${refresh_ids[0]}"
+                        fi
                         run_state="created"
                         persist_teardown_state
                         if terminate_and_wait_instances "$region" "${refresh_ids[@]}"; then
@@ -1534,10 +1613,25 @@ cmd_teardown() {
         done
         if [ "$sg_deleted" -ne 1 ] && [ "$recovered_after_last" -eq 1 ]; then
             say "retrying security group $sg_id deletion once after late instance termination"
+            sg_delete_submitted="1"
+            persist_teardown_state
             if attempt_delete_sg "$region" "$sg_id" "$state_dir"; then
                 sg_deleted=1
                 sg_create_state="deleted"
+                sg_delete_submitted=""
                 persist_teardown_state
+            else
+                del_rc=$?
+                if [ "$del_rc" -eq 1 ] && [ "$sg_observed" = "1" ] \
+                    && confirm_sg_absent_by_id "$region" "$sg_id" 2 "$reconcile_sleep"; then
+                    sg_deleted=1
+                    sg_create_state="deleted"
+                    sg_delete_submitted=""
+                    persist_teardown_state
+                elif [ "$del_rc" -eq 2 ] || [ "$del_rc" -eq 3 ]; then
+                    sg_delete_submitted=""
+                    persist_teardown_state
+                fi
             fi
         fi
         if [ "$sg_deleted" -ne 1 ]; then

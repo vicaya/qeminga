@@ -138,7 +138,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov@0.6.21
+          tool: cargo-llvm-cov@0.9.2
       - name: Measure, report, then gate
         run: scripts/ci/coverage.sh target/coverage
       - name: Coverage summary

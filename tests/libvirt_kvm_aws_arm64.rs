@@ -2452,4 +2452,136 @@ esac
         inst_calls >= 5,
         "expected refresh describe-instances after initial 4 attempts on DependencyViolation, got {inst_calls}"
     );
+
+    // Subcase H: Ambiguous CreateSecurityGroup where lookup exhausts all 4 attempts
+    // (FAKE_SG_DELAY=4) MUST fail closed (non-zero) and report the region + group name
+    // so an operator knows cleanup is incomplete (unlike definitive rejection in Subcase C).
+    let srv_h = tmp.path().join("srv_h");
+    let state_h = tmp.path().join("state_h");
+    let log_h = tmp.path().join("log_h");
+    std::fs::create_dir(&srv_h).unwrap();
+    let launch_h = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_h.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "707",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_h.status.success());
+    let td_h1 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_h.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
+            ("FAKE_SG_DELAY", "4"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    let td_h1_out = text(&td_h1);
+    assert!(
+        !td_h1.status.success(),
+        "exhausting SG discovery after an unconfirmed CreateSecurityGroup must fail non-zero:\n{td_h1_out}"
+    );
+    assert!(
+        td_h1_out.contains("us-east-1") && td_h1_out.contains("qeminga-kvm-arm64-707-1"),
+        "incomplete SG cleanup diagnostic must include region and group name:\n{td_h1_out}"
+    );
+    assert!(!srv_h.join("sg_deleted").exists());
+    // A second teardown once propagated discovers and deletes the group cleanly.
+    let td_h2 = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_h.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_h.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_h.to_str().unwrap()),
+            ("FAKE_SG_DELAY", "4"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_h2.status.success(), "{}", text(&td_h2));
+    assert!(srv_h.join("sg_deleted").exists());
+
+    // Subcase I: Instance becomes visible on the 12th DependencyViolation attempt
+    // (4 initial + 11 failed refreshes + 12th refresh = 16th describe-instances call).
+    // Teardown must terminate the instance AND run one final delete-security-group attempt
+    // so the group is deleted in the same invocation.
+    let srv_i = tmp.path().join("srv_i");
+    let state_i = tmp.path().join("state_i");
+    let log_i = tmp.path().join("log_i");
+    std::fs::create_dir(&srv_i).unwrap();
+    let launch_i = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_i.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "708",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_i.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_i.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_i.status.success());
+    let td_i = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_i.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_i.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_i.to_str().unwrap()),
+            ("FAKE_INST_DELAY", "15"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+            ("QEMINGA_AWS_RECONCILE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_i.status.success(),
+        "teardown must perform one final SG delete after 12th-attempt instance recovery:\n{}",
+        text(&td_i)
+    );
+    assert!(srv_i.join("instance_terminated").exists());
+    assert!(srv_i.join("sg_deleted").exists());
 }

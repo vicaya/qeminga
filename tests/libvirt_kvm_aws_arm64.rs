@@ -12,7 +12,7 @@
 //!   fallback list) configuration.
 //! - Provisions an ephemeral one-time arm64 Spot EC2 instance (zero IAM instance profile,
 //!   IMDSv2 required with hop limit 1, ephemeral per-run Ed25519 client and host keys,
-//!   temporary `${RUNNER_IP}/32:22` security group, 50-minute dead-man self-termination
+//!   temporary `${RUNNER_IP}/32:22` security group, 70-minute dead-man self-termination
 //!   timer), runs `scripts/ci/libvirt-kvm-smoke.sh` unprivileged under `qemu:///session`,
 //!   extracts only allowlisted regular evidence files, verifies the passing report locally,
 //!   and unconditionally tears down the EC2 instance and security group.
@@ -306,9 +306,48 @@ fn aws_arm64_kvm_workflow_uses_oidc_spot_config_and_hardened_evidence_pipeline()
     assert!(kvm.contains("runs-on: ubuntu-24.04\n"), "{kvm}");
     assert!(kvm.contains("id-token: write"), "{kvm}");
     assert!(kvm.contains("contents: read"), "{kvm}");
-    assert!(kvm.contains("timeout-minutes:"), "{kvm}");
+    let kvm_timeout_mins: u64 = kvm
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes:"))
+        .map(|v| v.trim().parse().unwrap())
+        .expect("kvm job must define timeout-minutes");
+    assert!(
+        kvm_timeout_mins >= 60,
+        "kvm job timeout-minutes ({kvm_timeout_mins}) must accommodate 20+ min bare-metal boot + cloud-init + smoke + teardown"
+    );
     assert!(!kvm.contains("continue-on-error"), "{kvm}");
     assert!(kvm.contains("persist-credentials: false"), "{kvm}");
+
+    // Script default timeouts must accommodate AWS bare-metal boot (>=20m) and keep the
+    // dead-man self-termination timer strictly above the job timeout so a healthy run is
+    // never killed mid-flight.
+    let script_src = std::fs::read_to_string(aws_script()).unwrap();
+    let parse_default = |name: &str| -> u64 {
+        script_src
+            .lines()
+            .find_map(|l| {
+                let idx = l.find(&format!("{name}=\""))?;
+                let rest = &l[idx + name.len() + 2..];
+                let end = rest.find('"')?;
+                rest[..end].parse::<u64>().ok()
+            })
+            .unwrap_or_else(|| panic!("missing default {name} in {}", aws_script().display()))
+    };
+    let ssh_timeout = parse_default("ssh_timeout");
+    let ready_timeout = parse_default("ready_timeout");
+    let self_term = parse_default("self_term");
+    assert!(
+        ssh_timeout >= 1200,
+        "default ssh_timeout ({ssh_timeout}s) must allow >=20m bare-metal startup"
+    );
+    assert!(
+        ready_timeout >= 1500 && ready_timeout > ssh_timeout,
+        "default ready_timeout ({ready_timeout}s) must exceed ssh_timeout ({ssh_timeout}s) for cloud-init bootstrap"
+    );
+    assert!(
+        self_term > kvm_timeout_mins,
+        "default self_term ({self_term}m) must exceed kvm job timeout-minutes ({kvm_timeout_mins}m)"
+    );
 
     // No runner.* context inside job-level env:.
     let kvm_header = &kvm[..kvm.find("\n    steps:\n").unwrap()];
@@ -877,6 +916,137 @@ fn aws_arm64_render_userdata_hardens_ssh_unprivileged_user_and_self_termination(
             text(&check)
         );
     }
+
+    // Extract /usr/local/sbin/qeminga-ci-bootstrap.sh from write_files and verify that
+    // failing BOTH systemd-run and shutdown fails closed BEFORE installing packages or
+    // allowing /run/qeminga-ci-ready to be published.
+    let bootstrap_path = tmp.path().join("qeminga-ci-bootstrap.sh");
+    let extract_py = r#"
+import sys
+lines = open(sys.argv[1], "r", encoding="utf-8").read().splitlines()
+in_file = False
+in_content = False
+buf = []
+for line in lines:
+    if line.strip() == "- path: /usr/local/sbin/qeminga-ci-bootstrap.sh":
+        in_file = True
+        continue
+    if in_file and not in_content:
+        if line.strip() == "content: |":
+            in_content = True
+        continue
+    if in_content:
+        if line.startswith("      "):
+            buf.append(line[6:])
+        elif line == "":
+            buf.append("")
+        else:
+            break
+assert buf, "failed to extract qeminga-ci-bootstrap.sh from user-data"
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(buf) + "\n")
+"#;
+    let ext = Command::new("python3")
+        .args([
+            "-IB",
+            "-c",
+            extract_py,
+            out_yaml.to_str().unwrap(),
+            bootstrap_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ext.status.success(), "{}", text(&ext));
+    std::fs::set_permissions(&bootstrap_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case 1: Both systemd-run and shutdown fail -> bootstrap MUST exit non-zero before apt-get.
+    let bin_both_fail = tmp.path().join("bin_timer_fail");
+    std::fs::create_dir(&bin_both_fail).unwrap();
+    let apt_canary = tmp.path().join("apt_reached_fail");
+    write_executable(
+        &bin_both_fail.join("systemd-run"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+    write_executable(
+        &bin_both_fail.join("shutdown"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+    write_executable(
+        &bin_both_fail.join("systemctl"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    write_executable(
+        &bin_both_fail.join("apt-get"),
+        &format!(
+            "#!/usr/bin/env bash\ntouch '{}'\nexit 0\n",
+            apt_canary.display()
+        ),
+    );
+    let mut cmd = Command::new("bash");
+    cmd.arg(&bootstrap_path).env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin_both_fail.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let fail_out = cmd.output().unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "bootstrap must fail closed when both systemd-run and shutdown fail:\n{}",
+        text(&fail_out)
+    );
+    assert!(
+        !apt_canary.exists(),
+        "bootstrap must abort before apt-get when self-termination timer cannot be armed"
+    );
+
+    // Case 2: systemd-run fails, shutdown succeeds -> bootstrap proceeds past the timer check.
+    let bin_fallback = tmp.path().join("bin_timer_fallback");
+    std::fs::create_dir(&bin_fallback).unwrap();
+    let shutdown_log = tmp.path().join("shutdown.log");
+    let apt_reached_fallback = tmp.path().join("apt_reached_fallback");
+    write_executable(
+        &bin_fallback.join("systemd-run"),
+        "#!/usr/bin/env bash\nexit 1\n",
+    );
+    write_executable(
+        &bin_fallback.join("shutdown"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"$*\" > '{}'\nexit 0\n",
+            shutdown_log.display()
+        ),
+    );
+    write_executable(
+        &bin_fallback.join("systemctl"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    );
+    write_executable(&bin_fallback.join("sleep"), "#!/usr/bin/env bash\nexit 0\n");
+    write_executable(
+        &bin_fallback.join("apt-get"),
+        &format!(
+            "#!/usr/bin/env bash\ntouch '{}'\nexit 42\n",
+            apt_reached_fallback.display()
+        ),
+    );
+    let mut cmd2 = Command::new("bash");
+    cmd2.arg(&bootstrap_path).env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin_fallback.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let _ = cmd2.output().unwrap();
+    assert!(
+        apt_reached_fallback.exists(),
+        "bootstrap should proceed past timer setup when shutdown fallback succeeds"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shutdown_log).unwrap().trim(),
+        "-P +50"
+    );
 }
 
 #[test]
@@ -1397,7 +1567,12 @@ fn aws_arm64_run_smoke_transfers_candidate_runs_unprivileged_and_retrieves_evide
     std::fs::create_dir(&out_dir).unwrap();
     std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Fake ssh capturing upload tarball, executing smoke command checks, and streaming back staged evidence.
+    let remote_root = tmp.path().join("remote_home");
+    std::fs::create_dir(&remote_root).unwrap();
+    std::fs::set_permissions(&remote_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Fake ssh extracting the uploaded bundle, executing the shared libvirt-kvm-smoke.sh
+    // result writer on the uploaded scripts, and streaming back staged evidence.
     let ssh_log = tmp.path().join("ssh_smoke.log");
     write_executable(
         &bin.join("ssh"),
@@ -1410,52 +1585,35 @@ case "$*" in
     * ) echo "missing StrictHostKeyChecking=yes" >&2; exit 9 ;;
 esac
 if [[ "$*" == *"tar -C"* && "$*" == *"-xf -"* ]]; then
-    # Consume uploaded payload stream and verify it contains candidate/qeminga and libvirt-kvm-smoke.sh.
-    list="$(tar -tf -)"
-    grep -qx 'candidate/qeminga' <<<"$list"
-    grep -qx 'scripts/ci/libvirt-kvm-smoke.sh' <<<"$list"
+    # Extract the uploaded bundle and verify it contains candidate/qeminga and libvirt-kvm-smoke.sh.
+    tar -C "$FAKE_REMOTE_HOME" -xf -
+    test -f "$FAKE_REMOTE_HOME/candidate/qeminga"
+    test -f "$FAKE_REMOTE_HOME/scripts/ci/libvirt-kvm-smoke.sh"
     exit 0
 fi
 if [[ "$*" == *"QEMINGA_E2E_CONNECT=qemu:///session"* ]]; then
-    # Verify remote smoke command never invokes sudo.
+    # Verify remote smoke command never invokes sudo, then produce authentic evidence using
+    # the uploaded shared writer (`libvirt-kvm-smoke.sh result`).
     [[ "$*" != *"sudo"* ]] || {{ echo "remote smoke must not use sudo" >&2; exit 9; }}
+    stage="$FAKE_REMOTE_HOME/stage"
+    (umask 0077 && mkdir -p "$stage/tests")
+    chmod 0700 "$stage" "$stage/tests"
+    for t in production_install accelerator_kvm libvirt_interop agent_shutdown; do
+        printf 'pass\n' > "$stage/tests/$t"
+        chmod 0600 "$stage/tests/$t"
+    done
+    printf 'RESULT: PASS (AC16)\n' > "$stage/e2e-libvirt.log"
+    chmod 0600 "$stage/e2e-libvirt.log"
+    QEMINGA_E2E_CONNECT=qemu:///session bash "$FAKE_REMOTE_HOME/scripts/ci/libvirt-kvm-smoke.sh" result \
+        --out "$stage" \
+        --arch aarch64 \
+        --source-sha "{SHA_A}" \
+        --binary-sha256 "{bin_sha}" \
+        --accelerator kvm
     exit 0
 fi
 if [[ "$*" == *"tar -C"* && "$*" == *"-cf -"* ]]; then
-    python3 -IB -c '
-import io, json, sys, tarfile
-res = {{
-    "schema": 1,
-    "suite": "libvirt-kvm-smoke-v1",
-    "repository": "vicaya/qeminga",
-    "source_sha": "{SHA_A}",
-    "arch": "aarch64",
-    "binary_sha256": "{bin_sha}",
-    "virtualization": {{"hypervisor": "qemu", "accelerator": "kvm", "machine": "virt"}},
-    "image": {{"file": "ubuntu-24.04-server-cloudimg-arm64.img", "release": "20260409", "sha256": "f"*64}},
-    "tests": {{
-        "production_install": "pass",
-        "accelerator_kvm": "pass",
-        "libvirt_interop": "pass",
-        "agent_shutdown": "pass",
-    }},
-    "result": "pass",
-}}
-buf = io.BytesIO()
-with tarfile.open(fileobj=buf, mode="w") as tf:
-    for name, data in [
-        ("result.json", (json.dumps(res) + "\n").encode()),
-        ("e2e-libvirt.log", b"RESULT: PASS (AC16)\n"),
-        ("tests/production_install", b"pass\n"),
-        ("tests/accelerator_kvm", b"pass\n"),
-        ("tests/libvirt_interop", b"pass\n"),
-        ("tests/agent_shutdown", b"pass\n"),
-    ]:
-        ti = tarfile.TarInfo(name)
-        ti.size = len(data)
-        tf.addfile(ti, io.BytesIO(data))
-sys.stdout.buffer.write(buf.getvalue())
-'
+    tar -C "$FAKE_REMOTE_HOME/stage" -cf - .
     exit 0
 fi
 exit 0
@@ -1482,7 +1640,10 @@ exit 0
             "--out",
             out_dir.to_str().unwrap(),
         ],
-        &[("FAKE_SSH_LOG", ssh_log.to_str().unwrap())],
+        &[
+            ("FAKE_SSH_LOG", ssh_log.to_str().unwrap()),
+            ("FAKE_REMOTE_HOME", remote_root.to_str().unwrap()),
+        ],
         Some(&bin),
     );
     assert!(
@@ -1510,7 +1671,10 @@ exit 0
             "--out",
             out_dir.to_str().unwrap(),
         ],
-        &[("FAKE_SSH_LOG", ssh_log.to_str().unwrap())],
+        &[
+            ("FAKE_SSH_LOG", ssh_log.to_str().unwrap()),
+            ("FAKE_REMOTE_HOME", remote_root.to_str().unwrap()),
+        ],
         Some(&bin),
     );
     assert!(ok.status.success(), "{}", text(&ok));
@@ -1520,5 +1684,533 @@ exit 0
         std::fs::read_to_string(out_dir.join("tests/accelerator_kvm")).unwrap(),
         "pass\n"
     );
+
+    // Run the exact workflow post-extraction evidence gate on the retrieved directory:
+    // ensure-result -> stage-evidence -> read-session-evidence-stdout -> verify-pass.
+    let kvm_script = root().join("scripts/ci/libvirt-kvm-smoke.sh");
+    let ensure = Command::new("bash")
+        .arg(&kvm_script)
+        .args([
+            "ensure-result",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--arch",
+            "aarch64",
+            "--source-sha",
+            SHA_A,
+            "--run-id",
+            "500",
+            "--run-attempt",
+            "1",
+            "--expect-sha256",
+            &bin_sha,
+        ])
+        .env("QEMINGA_E2E_CONNECT", "qemu:///session")
+        .output()
+        .unwrap();
+    assert!(ensure.status.success(), "ensure-result:\n{}", text(&ensure));
+
+    let stage_dir = tmp.path().join("stage");
+    let stage = Command::new("bash")
+        .arg(&kvm_script)
+        .args([
+            "stage-evidence",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--stage",
+            stage_dir.to_str().unwrap(),
+            "--arch",
+            "aarch64",
+            "--source-sha",
+            SHA_A,
+            "--run-id",
+            "500",
+            "--run-attempt",
+            "1",
+            "--expect-sha256",
+            &bin_sha,
+        ])
+        .env("QEMINGA_E2E_CONNECT", "qemu:///session")
+        .output()
+        .unwrap();
+    assert!(stage.status.success(), "stage-evidence:\n{}", text(&stage));
+
+    let read_res = Command::new("python3")
+        .args([
+            "-IB",
+            root()
+                .join("scripts/ci/libvirt_kvm_sysfs.py")
+                .to_str()
+                .unwrap(),
+            "read-session-evidence-stdout",
+            stage_dir.to_str().unwrap(),
+            "result.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        read_res.status.success(),
+        "read-session-evidence-stdout:\n{}",
+        text(&read_res)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&read_res.stdout).unwrap();
+    assert_eq!(parsed["result"], "pass", "{parsed}");
+    assert_eq!(parsed["source_sha"], SHA_A, "{parsed}");
+    assert_eq!(parsed["candidate_binary_sha256"], bin_sha, "{parsed}");
+    assert_eq!(parsed["architecture"], "aarch64", "{parsed}");
+
+    let verify = Command::new("bash")
+        .arg(&kvm_script)
+        .args([
+            "verify-pass",
+            "--out",
+            stage_dir.to_str().unwrap(),
+            "--arch",
+            "aarch64",
+            "--source-sha",
+            SHA_A,
+            "--expect-sha256",
+            &bin_sha,
+        ])
+        .env("QEMINGA_E2E_CONNECT", "qemu:///session")
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "verify-pass:\n{}", text(&verify));
     let _ = SHA_B;
+}
+
+#[test]
+fn aws_arm64_docs_oidc_trust_and_iam_policies_match_workflow() {
+    let wf = aws_workflow();
+    let wf_name = wf
+        .lines()
+        .find_map(|l| l.strip_prefix("name:"))
+        .map(str::trim)
+        .expect("workflow must define top-level name:");
+
+    let doc_path = root().join("docs/testing.md");
+    let doc = std::fs::read_to_string(&doc_path).unwrap();
+    let start = doc
+        .find("### AWS EC2 arm64 Spot KVM smoke lane")
+        .expect("docs/testing.md must document AWS EC2 arm64 Spot KVM lane");
+    let rest = &doc[start..];
+    let end = rest[1..].find("\n### ").map_or(rest.len(), |idx| idx + 1);
+    let section = &rest[..end];
+
+    // Document how operators inspect their repository's OIDC subject prefix and the one-time
+    // AWS Spot service-linked role prerequisite.
+    assert!(
+        section.contains("gh api repos/OWNER/REPO/actions/oidc/customization/sub"),
+        "docs must show how to inspect repository OIDC subject format"
+    );
+    assert!(
+        section.contains("AWSServiceRoleForEC2Spot") && section.contains("spot.amazonaws.com"),
+        "docs must document the one-time AWSServiceRoleForEC2Spot prerequisite"
+    );
+
+    // Extract the JSON fenced blocks (trust policy + permissions policy) from the section.
+    let mut json_blocks = Vec::new();
+    let mut cursor = section;
+    while let Some(open) = cursor.find("```json\n") {
+        let after = &cursor[open + "```json\n".len()..];
+        let close = after.find("\n```").expect("unclosed ```json block");
+        let block = &after[..close];
+        let val: serde_json::Value = serde_json::from_str(block)
+            .unwrap_or_else(|e| panic!("invalid JSON in docs/testing.md: {e}\n{block}"));
+        json_blocks.push((block.to_owned(), val));
+        cursor = &after[close + 4..];
+    }
+    assert_eq!(
+        json_blocks.len(),
+        2,
+        "expected trust policy + permissions policy JSON blocks"
+    );
+
+    // 1. Trust policy checks: immutable repo subject, direct-workflow claims only (NO job_workflow_ref).
+    let (trust_raw, trust) = &json_blocks[0];
+    assert!(
+        !trust_raw.contains("job_workflow_ref"),
+        "direct workflow must not require reusable-workflow-only job_workflow_ref:\n{trust_raw}"
+    );
+    let cond = &trust["Statement"][0]["Condition"]["StringEquals"];
+    assert_eq!(
+        cond["token.actions.githubusercontent.com:aud"],
+        "sts.amazonaws.com"
+    );
+    assert_eq!(
+        cond["token.actions.githubusercontent.com:sub"],
+        "repo:vicaya@11239/qeminga@1336322369:ref:refs/heads/main"
+    );
+    assert_eq!(
+        cond["token.actions.githubusercontent.com:repository_id"],
+        "1336322369"
+    );
+    assert_eq!(
+        cond["token.actions.githubusercontent.com:ref"],
+        "refs/heads/main"
+    );
+    assert_eq!(
+        cond["token.actions.githubusercontent.com:workflow"],
+        wf_name
+    );
+
+    // 2. Permissions policy checks: includes ec2:DescribeSecurityGroups for lost-reply teardown,
+    //    and keeps the CI role EC2-only (zero iam:* actions).
+    let (perm_raw, perm) = &json_blocks[1];
+    assert!(
+        !perm_raw.contains("iam:"),
+        "CI role must remain EC2-only with no iam:* permissions:\n{perm_raw}"
+    );
+    let statements = perm["Statement"].as_array().unwrap();
+    let has_action = |wanted: &str| -> bool {
+        statements.iter().any(|st| match &st["Action"] {
+            serde_json::Value::String(s) => s == wanted,
+            serde_json::Value::Array(arr) => arr.iter().any(|a| a.as_str() == Some(wanted)),
+            _ => false,
+        })
+    };
+    assert!(
+        has_action("ec2:DescribeSecurityGroups"),
+        "IAM permissions must include ec2:DescribeSecurityGroups for lost CreateSecurityGroup reconciliation"
+    );
+    assert!(has_action("ec2:DescribeInstances"));
+    assert!(has_action("ec2:TerminateInstances"));
+    assert!(has_action("ec2:DeleteSecurityGroup"));
+}
+
+#[test]
+fn aws_arm64_launch_and_teardown_reconcile_lost_create_responses() {
+    require_jq();
+    let tmp = private_tempdir();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+
+    write_executable(
+        &bin.join("curl"),
+        "#!/usr/bin/env bash\necho '198.51.100.42'\n",
+    );
+    write_executable(&bin.join("ssh"), "#!/usr/bin/env bash\nexit 1\n");
+
+    // Stateful fake aws CLI that can drop CreateSecurityGroup or RunInstances responses
+    // AFTER recording the created resource server-side, enforcing DependencyViolation if
+    // teardown tries to delete an SG before terminating the orphaned instance.
+    write_executable(
+        &bin.join("aws"),
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf 'AWS:%s\n' "$*" >> "$FAKE_CALL_LOG"
+args="$*"
+case "$args" in
+    *"ec2 describe-instance-types"*)
+        echo '[{"Type":"c6g.metal","Arches":["arm64"]}]'
+        ;;
+    *"ec2 describe-images"*)
+        printf 'ami-0abcdef1234567890\t/dev/sda1\n'
+        ;;
+    *"ec2 describe-vpcs"*)
+        echo 'vpc-0123456789abcdef0'
+        ;;
+    *"ec2 describe-subnets"*)
+        printf 'subnet-aaaa1111\tus-east-1a\tvpc-0123456789abcdef0\n'
+        ;;
+    *"ec2 describe-instance-type-offerings"*)
+        echo 'us-east-1a'
+        ;;
+    *"ec2 create-security-group"*)
+        if [ "${FAKE_MODE:-}" = "lost_sg_reply" ]; then
+            echo 'sg-02222222222222222' > "$FAKE_SERVER_DIR/sg_id"
+            echo 'Read timeout on endpoint URL' >&2
+            exit 255
+        fi
+        if [ "${FAKE_MODE:-}" = "sg_hard_fail" ]; then
+            echo 'An error occurred (SecurityGroupLimitExceeded)' >&2
+            exit 254
+        fi
+        echo 'sg-01111111111111111' > "$FAKE_SERVER_DIR/sg_id"
+        echo 'sg-01111111111111111'
+        ;;
+    *"ec2 authorize-security-group-ingress"*)
+        ;;
+    *"ec2 run-instances"*)
+        if [ "${FAKE_MODE:-}" = "lost_run_reply" ]; then
+            tok="$(printf '%s\n' "$@" | awk '$0 == "--client-token" { getline; print; exit }')"
+            printf '%s\ti-09999999999999999\n' "$tok" > "$FAKE_SERVER_DIR/instance"
+            echo 'Connection was closed before we received a valid response' >&2
+            exit 255
+        fi
+        echo 'i-0000000000000000'
+        ;;
+    *"ec2 describe-instances"*)
+        if [ "${FAKE_DESCRIBE_FAIL:-}" = "instances" ]; then
+            echo 'An error occurred (RequestExpired)' >&2
+            exit 254
+        fi
+        if [ -f "$FAKE_SERVER_DIR/instance" ] && [ ! -f "$FAKE_SERVER_DIR/instance_terminated" ]; then
+            [[ "$args" == *"Name=tag:qeminga-managed,Values=true"* ]] || { echo "missing managed tag filter" >&2; exit 1; }
+            [[ "$args" == *"Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64"* ]] || { echo "missing workflow tag filter" >&2; exit 1; }
+            IFS=$'\t' read -r stored_tok stored_id < "$FAKE_SERVER_DIR/instance"
+            if [[ "$args" == *"Name=client-token,Values="*"${stored_tok}"* ]]; then
+                echo "$stored_id"
+                exit 0
+            fi
+        fi
+        echo ""
+        ;;
+    *"ec2 describe-security-groups"*)
+        if [ "${FAKE_DESCRIBE_FAIL:-}" = "sgs" ]; then
+            echo 'An error occurred (RequestExpired)' >&2
+            exit 254
+        fi
+        if [ -f "$FAKE_SERVER_DIR/sg_id" ] && [ ! -f "$FAKE_SERVER_DIR/sg_deleted" ]; then
+            [[ "$args" == *"Name=vpc-id,Values=vpc-0123456789abcdef0"* ]] || { echo "missing vpc-id filter" >&2; exit 1; }
+            [[ "$args" == *"Name=group-name,Values=qeminga-kvm-arm64-"* ]] || { echo "missing group-name filter" >&2; exit 1; }
+            [[ "$args" == *"Name=tag:qeminga-managed,Values=true"* ]] || { echo "missing managed tag filter" >&2; exit 1; }
+            [[ "$args" == *"Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64"* ]] || { echo "missing workflow tag filter" >&2; exit 1; }
+            cat "$FAKE_SERVER_DIR/sg_id"
+            exit 0
+        fi
+        echo "None"
+        ;;
+    *"ec2 terminate-instances"*)
+        touch "$FAKE_SERVER_DIR/instance_terminated"
+        ;;
+    *"ec2 wait instance-terminated"*)
+        ;;
+    *"ec2 delete-security-group"*)
+        if [ -f "$FAKE_SERVER_DIR/instance" ] && [ ! -f "$FAKE_SERVER_DIR/instance_terminated" ]; then
+            echo 'An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation' >&2
+            exit 254
+        fi
+        touch "$FAKE_SERVER_DIR/sg_deleted"
+        ;;
+    *)
+        echo "unexpected aws command: $args" >&2
+        exit 99
+        ;;
+esac
+"#,
+    );
+
+    // Subcase A: RunInstances accepts instance server-side then drops the CLI reply.
+    let srv_a = tmp.path().join("srv_a");
+    let state_a = tmp.path().join("state_a");
+    let log_a = tmp.path().join("log_a");
+    std::fs::create_dir(&srv_a).unwrap();
+    let launch_a = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_a.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "701",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_run_reply"),
+            ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !launch_a.status.success(),
+        "lost RunInstances reply must fail launch"
+    );
+    let kv_a = parse_kv_file(&state_a.join("state.env"));
+    assert_eq!(kv_a.get("REGION").map(String::as_str), Some("us-east-1"));
+    assert_eq!(
+        kv_a.get("SG_ID").map(String::as_str),
+        Some("sg-01111111111111111")
+    );
+    assert_eq!(
+        kv_a.get("CLIENT_TOKENS").map(String::as_str),
+        Some("qeminga-701-1-1")
+    );
+
+    let td_a = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_a.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_a.status.success(),
+        "teardown must reconcile and terminate orphaned instance before deleting SG:\n{}",
+        text(&td_a)
+    );
+    assert!(srv_a.join("instance_terminated").exists());
+    assert!(srv_a.join("sg_deleted").exists());
+    let calls_a = std::fs::read_to_string(&log_a).unwrap();
+    assert!(
+        calls_a.contains(
+            "ec2 terminate-instances --region us-east-1 --instance-ids i-09999999999999999"
+        ),
+        "{calls_a}"
+    );
+    assert!(
+        calls_a.contains(
+            "ec2 delete-security-group --region us-east-1 --group-id sg-01111111111111111"
+        ),
+        "{calls_a}"
+    );
+
+    // Subcase B: CreateSecurityGroup succeeds server-side then drops the CLI reply.
+    let srv_b = tmp.path().join("srv_b");
+    let state_b = tmp.path().join("state_b");
+    let log_b = tmp.path().join("log_b");
+    std::fs::create_dir(&srv_b).unwrap();
+    let launch_b = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_b.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "702",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "lost_sg_reply"),
+            ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !launch_b.status.success(),
+        "lost CreateSecurityGroup reply must fail launch"
+    );
+    let kv_b = parse_kv_file(&state_b.join("state.env"));
+    assert_eq!(kv_b.get("REGION").map(String::as_str), Some("us-east-1"));
+    assert_eq!(
+        kv_b.get("VPC_ID").map(String::as_str),
+        Some("vpc-0123456789abcdef0")
+    );
+    assert_eq!(
+        kv_b.get("SG_NAME").map(String::as_str),
+        Some("qeminga-kvm-arm64-702-1")
+    );
+
+    let td_b = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_b.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_b.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_b.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        td_b.status.success(),
+        "teardown must reconcile and delete SG created before lost reply:\n{}",
+        text(&td_b)
+    );
+    assert!(srv_b.join("sg_deleted").exists());
+    let calls_b = std::fs::read_to_string(&log_b).unwrap();
+    assert!(
+        calls_b.contains("ec2 describe-security-groups"),
+        "{calls_b}"
+    );
+    assert!(
+        calls_b.contains(
+            "ec2 delete-security-group --region us-east-1 --group-id sg-02222222222222222"
+        ),
+        "{calls_b}"
+    );
+
+    // Subcase C: Genuine CreateSecurityGroup rejection (nothing created server-side) -> teardown exits 0 cleanly.
+    let srv_c = tmp.path().join("srv_c");
+    let state_c = tmp.path().join("state_c");
+    let log_c = tmp.path().join("log_c");
+    std::fs::create_dir(&srv_c).unwrap();
+    let launch_c = run_aws_script(
+        &[
+            "launch",
+            "--state-dir",
+            state_c.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+            "--instance-type",
+            "c6g.metal",
+            "--run-id",
+            "703",
+            "--run-attempt",
+            "1",
+        ],
+        &[
+            ("FAKE_MODE", "sg_hard_fail"),
+            ("FAKE_SERVER_DIR", srv_c.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_c.to_str().unwrap()),
+        ],
+        Some(&bin),
+    );
+    assert!(!launch_c.status.success());
+    let td_c = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_c.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_c.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_c.to_str().unwrap()),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(td_c.status.success(), "{}", text(&td_c));
+    let calls_c = std::fs::read_to_string(&log_c).unwrap();
+    assert!(
+        calls_c.contains("ec2 describe-security-groups"),
+        "{calls_c}"
+    );
+    assert!(!calls_c.contains("ec2 delete-security-group"), "{calls_c}");
+
+    // Subcase D: Describe API error during reconciliation must fail teardown non-zero.
+    let td_err = run_aws_script(
+        &[
+            "teardown",
+            "--state-dir",
+            state_a.to_str().unwrap(),
+            "--region",
+            "us-east-1",
+        ],
+        &[
+            ("FAKE_SERVER_DIR", srv_a.to_str().unwrap()),
+            ("FAKE_CALL_LOG", log_a.to_str().unwrap()),
+            ("FAKE_DESCRIBE_FAIL", "instances"),
+            ("QEMINGA_AWS_SG_DELETE_SLEEP_SECS", "0"),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        !td_err.status.success(),
+        "teardown must fail non-zero when instance reconciliation describe fails"
+    );
 }

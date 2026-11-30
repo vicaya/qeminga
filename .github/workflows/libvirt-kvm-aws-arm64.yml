@@ -14,7 +14,7 @@
 #      scoped strictly to this job), launches a one-time arm64 Spot EC2
 #      instance (default `c6g.metal`, IMDSv2 required with hop limit 1, zero
 #      IAM instance profile, ephemeral Ed25519 host+client SSH keys, temporary
-#      `${RUNNER_IP}/32:22` security group, 50-minute dead-man poweroff timer),
+#      `${RUNNER_IP}/32:22` security group, 70-minute dead-man poweroff timer),
 #      executes `scripts/ci/libvirt-kvm-smoke.sh` unprivileged under
 #      `qemu:///session`, retrieves only allowlisted evidence files, always
 #      terminates the EC2 instance and deletes the ephemeral security group,
@@ -187,7 +187,7 @@ jobs:
     needs: [gate, candidate]
     if: github.ref == 'refs/heads/main' && needs.gate.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write

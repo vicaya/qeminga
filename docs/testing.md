@@ -199,14 +199,17 @@ virtualization later):
   instance (30 GiB encrypted GP3 root volume with `DeleteOnTermination=true`,
   `InstanceInitiatedShutdownBehavior=terminate`, falling back across available
   AZs and comma-separated instance types on Spot capacity errors), arms a
-  50-minute dead-man `/sbin/poweroff` timer in cloud-init so even a lost runner
-  cannot leave a host billing, and connects with `StrictHostKeyChecking=yes`
-  pinned to the ephemeral host key as unprivileged `qeminga-ci` (group `kvm`,
-  no `sudo`). `run-smoke` reuses `scripts/ci/libvirt-kvm-smoke.sh` under
-  `qemu:///session`, extracts only allowlisted regular evidence files, and
-  `teardown` (`if: always()`) unconditionally terminates the instance and
-  deletes the temporary Security Group before local `ensure-result`,
-  `stage-evidence`, upload, and `verify-pass` run.
+  70-minute dead-man `/sbin/poweroff` timer in cloud-init (requiring at least
+  one timer scheduler to succeed before marking the host ready, so even a lost
+  runner cannot leave a host billing), and connects with
+  `StrictHostKeyChecking=yes` pinned to the ephemeral host key as unprivileged
+  `qeminga-ci` (group `kvm`, no `sudo`). `run-smoke` reuses
+  `scripts/ci/libvirt-kvm-smoke.sh` under `qemu:///session`, extracts only
+  allowlisted regular evidence files, and `teardown` (`if: always()`)
+  unconditionally terminates the instance and deletes the temporary Security
+  Group (reconciling orphaned IDs via persisted client tokens and group name
+  even if a `CreateSecurityGroup` or `RunInstances` reply was lost) before
+  local `ensure-result`, `stage-evidence`, upload, and `verify-pass` run.
 
 **Configuration (Repository Secrets / Variables & `workflow_dispatch` inputs):**
 
@@ -223,6 +226,14 @@ virtualization later):
 `AWS_KVM_ARM64_ROLE_ARN` after adding GitHub's `token.actions.githubusercontent.com`
 OIDC identity provider with audience `sts.amazonaws.com`):
 
+`vicaya/qeminga` uses GitHub's immutable OIDC subject format (`@<owner_id>` /
+`@<repo_id>`). For forks or other repositories, inspect your exact subject
+prefix with `gh api repos/OWNER/REPO/actions/oidc/customization/sub` (and your
+numeric repository ID) before installing the policy. Because `kvm` is a direct
+job in `.github/workflows/libvirt-kvm-aws-arm64.yml` rather than a reusable
+workflow, scope the trust policy with `sub`, `repository_id`, `ref`, and
+`workflow` (matching the workflow's top-level `name:`), not `job_workflow_ref`:
+
 ```json
 {
   "Version": "2012-10-17",
@@ -236,8 +247,10 @@ OIDC identity provider with audience `sts.amazonaws.com`):
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:vicaya/qeminga:ref:refs/heads/main",
-          "token.actions.githubusercontent.com:job_workflow_ref": "vicaya/qeminga/.github/workflows/libvirt-kvm-aws-arm64.yml@refs/heads/main"
+          "token.actions.githubusercontent.com:sub": "repo:vicaya@11239/qeminga@1336322369:ref:refs/heads/main",
+          "token.actions.githubusercontent.com:repository_id": "1336322369",
+          "token.actions.githubusercontent.com:ref": "refs/heads/main",
+          "token.actions.githubusercontent.com:workflow": "libvirt KVM smoke (AWS EC2 arm64 Spot)"
         }
       }
     }
@@ -245,8 +258,18 @@ OIDC identity provider with audience `sts.amazonaws.com`):
 }
 ```
 
-**Minimum AWS IAM permissions policy** (zero `iam:PassRole`, zero S3/SSM;
-destructive actions scoped strictly to resources tagged
+**One-time AWS account prerequisite for Spot:** on an AWS account that has
+never launched an EC2 Spot instance before, an account administrator must ensure
+the `AWSServiceRoleForEC2Spot` service-linked role exists once (so the nightly
+CI role keeps strictly EC2-only permissions with zero `iam:*` actions):
+
+```sh
+aws iam get-role --role-name AWSServiceRoleForEC2Spot >/dev/null 2>&1 \
+  || aws iam create-service-linked-role --aws-service-name spot.amazonaws.com
+```
+
+**Minimum AWS IAM permissions policy** (EC2-only, zero `iam:*` / `iam:PassRole`,
+zero S3/SSM; destructive actions scoped strictly to resources tagged
 `qeminga-managed=true` and `qeminga-workflow=libvirt-kvm-aws-arm64`):
 
 ```json
@@ -261,6 +284,7 @@ destructive actions scoped strictly to resources tagged
         "ec2:DescribeInstances",
         "ec2:DescribeInstanceTypes",
         "ec2:DescribeInstanceTypeOfferings",
+        "ec2:DescribeSecurityGroups",
         "ec2:DescribeSubnets",
         "ec2:DescribeVpcs"
       ],

@@ -103,6 +103,19 @@ check_subnet_id() {
     [[ "$1" =~ ^subnet-[0-9a-f]{8,17}$ ]] || die "invalid EC2 subnet ID: '$1'"
 }
 
+check_vpc_id() {
+    [[ "$1" =~ ^vpc-[0-9a-f]{8,17}$ ]] || die "invalid EC2 VPC ID: '$1'"
+}
+
+check_sg_name() {
+    [[ "$1" =~ ^qeminga-kvm-arm64-[0-9]+-[0-9]+$ ]] || die "invalid ephemeral SG name: '$1'"
+}
+
+check_client_tokens() {
+    [[ "$1" =~ ^qeminga-[0-9]+-[0-9]+-[0-9]+(,qeminga-[0-9]+-[0-9]+-[0-9]+)*$ ]] \
+        || die "invalid EC2 client token list: '$1'"
+}
+
 check_ami_id() {
     [[ "$1" =~ ^ami-[0-9a-f]{8,17}$ ]] || die "invalid EC2 AMI ID: '$1'"
 }
@@ -386,7 +399,7 @@ cmd_should_run() {
 # ---- render-userdata ------------------------------------------------------
 
 cmd_render_userdata() {
-    local host_priv="" host_pub="" client_pub="" out_path="" self_term="50"
+    local host_priv="" host_pub="" client_pub="" out_path="" self_term="70"
     while [ $# -gt 0 ]; do
         case "$1" in
             --host-priv-file) host_priv="${2:-}"; shift 2 ;;
@@ -443,8 +456,13 @@ export DEBIAN_FRONTEND=noninteractive
 
 # Arm a dead-man poweroff timer immediately so even a lost GitHub runner
 # cannot leave an EC2 Spot bare-metal host billing beyond {self_term} minutes.
-systemd-run --on-active={self_term}m --unit=qeminga-self-terminate /sbin/poweroff \\
-    || shutdown -P +{self_term} || true
+# Require at least one scheduler to succeed before marking the host ready.
+if ! systemd-run --on-active={self_term}m --unit=qeminga-self-terminate /sbin/poweroff; then
+    if ! shutdown -P +{self_term}; then
+        echo "bootstrap: failed to arm {self_term}m self-termination timer" >&2
+        exit 1
+    fi
+fi
 
 systemctl reload ssh || systemctl reload sshd || true
 
@@ -516,7 +534,11 @@ PY
 cmd_launch() {
     local state_dir="" region="" instance_types_raw="" run_id="" attempt=""
     local subnet_id="" ami_id="" spot_max_price=""
-    local ssh_timeout="600" ready_timeout="600" self_term="50"
+    # AWS documents that bare-metal instances can take 20+ minutes after entering
+    # `running` before becoming network-accessible; allow 25m for SSH + 30m total
+    # for cloud-init bootstrap, paired with a 70m dead-man poweroff timer above
+    # the 60m workflow job timeout.
+    local ssh_timeout="1500" ready_timeout="1800" self_term="70"
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -629,6 +651,7 @@ cmd_launch() {
         [ "$s_id" = "$subnet_id" ] && [ -n "$s_az" ] && [ -n "$s_vpc" ] \
             || die "invalid subnet metadata for $subnet_id in $region"
         vpc_id="$s_vpc"
+        check_vpc_id "$vpc_id"
         all_subnets=("${s_id}:${s_az}")
     else
         vpc_id="$(aws ec2 describe-vpcs \
@@ -638,6 +661,7 @@ cmd_launch() {
             --output text)" || die "failed to query default VPC in $region"
         [ -n "$vpc_id" ] && [ "$vpc_id" != "None" ] \
             || die "no default VPC in $region; configure AWS_KVM_ARM64_SUBNET_ID"
+        check_vpc_id "$vpc_id"
         local sub_rows="" s_id="" s_az="" s_vpc=""
         sub_rows="$(aws ec2 describe-subnets \
             --region "$region" \
@@ -669,6 +693,17 @@ cmd_launch() {
 
     local res_name="qeminga-kvm-arm64-${run_id}-${attempt}"
     local sg_tags="ResourceType=security-group,Tags=[{Key=Name,Value=${res_name}},{Key=qeminga-managed,Value=true},{Key=qeminga-workflow,Value=libvirt-kvm-aws-arm64},{Key=qeminga-run-id,Value=${run_id}},{Key=qeminga-run-attempt,Value=${attempt}}]"
+
+    # Persist region, VPC, and deterministic SG name BEFORE submission so teardown
+    # can reconcile and delete the SG even if the CreateSecurityGroup reply is lost.
+    write_state_env "$state_dir" \
+        "REGION=$region" \
+        "VPC_ID=$vpc_id" \
+        "SG_NAME=$res_name" \
+        "AMI_ID=$resolved_ami" \
+        "RUN_ID=$run_id" \
+        "RUN_ATTEMPT=$attempt"
+
     say "creating ephemeral security group $res_name in $vpc_id"
     local sg_id=""
     sg_id="$(aws ec2 create-security-group \
@@ -684,8 +719,12 @@ cmd_launch() {
     # Persist SG_ID immediately so teardown always deletes it on any subsequent failure.
     write_state_env "$state_dir" \
         "REGION=$region" \
+        "VPC_ID=$vpc_id" \
+        "SG_NAME=$res_name" \
         "SG_ID=$sg_id" \
-        "AMI_ID=$resolved_ami"
+        "AMI_ID=$resolved_ami" \
+        "RUN_ID=$run_id" \
+        "RUN_ATTEMPT=$attempt"
 
     aws ec2 authorize-security-group-ingress \
         --region "$region" \
@@ -708,6 +747,7 @@ cmd_launch() {
     local common_tags="{Key=Name,Value=${res_name}},{Key=qeminga-managed,Value=true},{Key=qeminga-workflow,Value=libvirt-kvm-aws-arm64},{Key=qeminga-run-id,Value=${run_id}},{Key=qeminga-run-attempt,Value=${attempt}}"
 
     local instance_id="" launched_type="" launched_subnet="" launched_az="" try_idx=0
+    local attempted_tokens=""
     for itype in "${types[@]}"; do
         local -a try_subnets=()
         if [ -n "$subnet_id" ]; then
@@ -734,11 +774,29 @@ cmd_launch() {
             fi
         fi
 
-        local pair s_id s_az launch_err="" launch_out=""
+        local pair s_id s_az launch_err="" launch_out="" client_token=""
         for pair in "${try_subnets[@]}"; do
             s_id="${pair%%:*}"
             s_az="${pair#*:}"
             try_idx=$((try_idx + 1))
+            client_token="qeminga-${run_id}-${attempt}-${try_idx}"
+            if [ -n "$attempted_tokens" ]; then
+                attempted_tokens="${attempted_tokens},${client_token}"
+            else
+                attempted_tokens="$client_token"
+            fi
+            # Persist pending client token(s) BEFORE submission so teardown can
+            # reconcile and terminate any accepted instance if the CLI reply is lost.
+            write_state_env "$state_dir" \
+                "REGION=$region" \
+                "VPC_ID=$vpc_id" \
+                "SG_NAME=$res_name" \
+                "SG_ID=$sg_id" \
+                "AMI_ID=$resolved_ami" \
+                "RUN_ID=$run_id" \
+                "RUN_ATTEMPT=$attempt" \
+                "CLIENT_TOKENS=$attempted_tokens"
+
             say "requesting Spot $itype in $s_az ($s_id)"
             launch_err="$(mktemp "$state_dir/.run-instances.err.XXXXXX")"
             if launch_out="$(aws ec2 run-instances \
@@ -755,7 +813,7 @@ cmd_launch() {
                 --block-device-mappings "$bdm" \
                 --user-data "file://${state_dir}/user-data.yaml" \
                 --tag-specifications "ResourceType=instance,Tags=[${common_tags}]" "ResourceType=volume,Tags=[${common_tags}]" \
-                --client-token "qeminga-${run_id}-${attempt}-${try_idx}" \
+                --client-token "$client_token" \
                 --query 'Instances[0].InstanceId' \
                 --output text 2>"$launch_err")"; then
                 rm -f "$launch_err"
@@ -768,8 +826,13 @@ cmd_launch() {
                 # Persist INSTANCE_ID immediately before any wait.
                 write_state_env "$state_dir" \
                     "REGION=$region" \
+                    "VPC_ID=$vpc_id" \
+                    "SG_NAME=$res_name" \
                     "SG_ID=$sg_id" \
                     "AMI_ID=$resolved_ami" \
+                    "RUN_ID=$run_id" \
+                    "RUN_ATTEMPT=$attempt" \
+                    "CLIENT_TOKENS=$attempted_tokens" \
                     "INSTANCE_ID=$instance_id" \
                     "INSTANCE_TYPE=$launched_type" \
                     "SUBNET_ID=$launched_subnet" \
@@ -810,8 +873,13 @@ cmd_launch() {
 
     write_state_env "$state_dir" \
         "REGION=$region" \
+        "VPC_ID=$vpc_id" \
+        "SG_NAME=$res_name" \
         "SG_ID=$sg_id" \
         "AMI_ID=$resolved_ami" \
+        "RUN_ID=$run_id" \
+        "RUN_ATTEMPT=$attempt" \
+        "CLIENT_TOKENS=$attempted_tokens" \
         "INSTANCE_ID=$instance_id" \
         "INSTANCE_TYPE=$launched_type" \
         "SUBNET_ID=$launched_subnet" \
@@ -1175,30 +1243,92 @@ cmd_teardown() {
         return 0
     fi
 
-    local region="" instance_id="" sg_id=""
+    local region="" vpc_id="" sg_name="" instance_id="" sg_id="" client_tokens=""
     region="$(read_state_key "$state_file" "REGION")"
     [ -n "$region" ] || region="$region_arg"
     [ -n "$region" ] && check_region "$region"
+    vpc_id="$(read_state_key "$state_file" "VPC_ID")"
+    sg_name="$(read_state_key "$state_file" "SG_NAME")"
     instance_id="$(read_state_key "$state_file" "INSTANCE_ID")"
     sg_id="$(read_state_key "$state_file" "SG_ID")"
+    client_tokens="$(read_state_key "$state_file" "CLIENT_TOKENS")"
 
     local rc=0
+    local -a instance_ids=()
     if [ -n "$instance_id" ]; then
         [[ "$instance_id" =~ ^i-[0-9a-f]{8,17}$ ]] || die "corrupt INSTANCE_ID in $state_file"
-        say "terminating EC2 Spot instance $instance_id in $region"
-        if aws ec2 terminate-instances --region "$region" --instance-ids "$instance_id" >/dev/null; then
-            say "waiting for $instance_id to terminate"
-            if ! aws ec2 wait instance-terminated --region "$region" --instance-ids "$instance_id"; then
-                echo "teardown: warning: wait instance-terminated failed for $instance_id" >&2
+        instance_ids+=("$instance_id")
+    elif [ -n "$client_tokens" ]; then
+        [ -n "$region" ] || die "cannot reconcile pending client token(s) without REGION"
+        check_client_tokens "$client_tokens"
+        say "reconciling any EC2 instance created for pending client token(s) $client_tokens in $region"
+        local found_instances=""
+        if found_instances="$(aws ec2 describe-instances \
+            --region "$region" \
+            --filters \
+                "Name=client-token,Values=$client_tokens" \
+                "Name=tag:qeminga-managed,Values=true" \
+                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output text)"; then
+            local iid=""
+            for iid in $found_instances; do
+                [ "$iid" = "None" ] && continue
+                [[ "$iid" =~ ^i-[0-9a-f]{8,17}$ ]] \
+                    || die "unexpected reconciled EC2 instance ID '$iid'"
+                instance_ids+=("$iid")
+            done
+        else
+            echo "teardown: error: describe-instances failed while reconciling pending client token(s) $client_tokens" >&2
+            rc=1
+        fi
+    fi
+
+    if [ "${#instance_ids[@]}" -gt 0 ]; then
+        [ -n "$region" ] || die "cannot terminate EC2 instance(s) without REGION"
+        say "terminating EC2 Spot instance(s) ${instance_ids[*]} in $region"
+        if aws ec2 terminate-instances --region "$region" --instance-ids "${instance_ids[@]}" >/dev/null; then
+            say "waiting for ${instance_ids[*]} to terminate"
+            if ! aws ec2 wait instance-terminated --region "$region" --instance-ids "${instance_ids[@]}"; then
+                echo "teardown: warning: wait instance-terminated failed for ${instance_ids[*]}" >&2
                 rc=1
             fi
         else
-            echo "teardown: error: terminate-instances failed for $instance_id" >&2
+            echo "teardown: error: terminate-instances failed for ${instance_ids[*]}" >&2
+            rc=1
+        fi
+    fi
+
+    if [ -z "$sg_id" ] && [ -n "$vpc_id" ] && [ -n "$sg_name" ]; then
+        [ -n "$region" ] || die "cannot reconcile ephemeral security group without REGION"
+        check_vpc_id "$vpc_id"
+        check_sg_name "$sg_name"
+        say "reconciling ephemeral security group $sg_name in $vpc_id ($region)"
+        local found_sg=""
+        if found_sg="$(aws ec2 describe-security-groups \
+            --region "$region" \
+            --filters \
+                "Name=vpc-id,Values=$vpc_id" \
+                "Name=group-name,Values=$sg_name" \
+                "Name=tag:qeminga-managed,Values=true" \
+                "Name=tag:qeminga-workflow,Values=libvirt-kvm-aws-arm64" \
+            --query 'SecurityGroups[0].GroupId' \
+            --output text)"; then
+            found_sg="$(printf '%s' "$found_sg" | tr -d '[:space:]')"
+            if [ -n "$found_sg" ] && [ "$found_sg" != "None" ]; then
+                [[ "$found_sg" =~ ^sg-[0-9a-f]{8,17}$ ]] \
+                    || die "unexpected reconciled security group ID '$found_sg'"
+                sg_id="$found_sg"
+            fi
+        else
+            echo "teardown: error: describe-security-groups failed while reconciling $sg_name in $vpc_id" >&2
             rc=1
         fi
     fi
 
     if [ -n "$sg_id" ]; then
+        [ -n "$region" ] || die "cannot delete security group $sg_id without REGION"
         [[ "$sg_id" =~ ^sg-[0-9a-f]{8,17}$ ]] || die "corrupt SG_ID in $state_file"
         say "deleting ephemeral security group $sg_id in $region"
         local sleep_secs="${QEMINGA_AWS_SG_DELETE_SLEEP_SECS:-10}"

@@ -70,7 +70,7 @@ jobs:
       ami_id: ${{ steps.config.outputs.ami_id }}
       spot_max_price: ${{ steps.config.outputs.spot_max_price }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -154,7 +154,7 @@ jobs:
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -176,7 +176,7 @@ jobs:
             --binary target/release/qeminga --arch aarch64 --source-sha "$GITHUB_SHA" \
             --version "$version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --runner ubuntu-24.04-arm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: candidate-kvm-aws-arm64
           path: candidate/
@@ -207,10 +207,10 @@ jobs:
             echo "AWS_STATE_DIR=$aws_state"
           } >> "$GITHUB_ENV"
       - id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: candidate-kvm-aws-arm64
           path: candidate
@@ -300,7 +300,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: always() && steps.prep_out.outcome == 'success' && steps.ensure_result.outcome == 'success' && steps.stage_evidence.outcome == 'success' && steps.stage_evidence.outputs.dir != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libvirt-kvm-aws-arm64
           path: ${{ steps.stage_evidence.outputs.dir }}/

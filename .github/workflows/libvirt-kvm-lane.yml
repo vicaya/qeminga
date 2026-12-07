@@ -100,7 +100,7 @@ jobs:
       EXPECTED_RUNNER_ARCH: ${{ needs.verify.outputs.expected_arch }}
       TARGET_REV: ${{ needs.verify.outputs.target_rev }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: vicaya/qeminga
           ref: ${{ needs.verify.outputs.target_rev }}
@@ -128,7 +128,7 @@ jobs:
             --binary target/release/qeminga --arch "$ARCH" --source-sha "$TARGET_REV" \
             --version "$version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --runner "$RUNNER_LABEL"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: candidate-kvm-${{ inputs.arch }}
           path: candidate/
@@ -154,7 +154,7 @@ jobs:
       OUT: ${{ github.workspace }}/libvirt-kvm-out
       QEMINGA_E2E_CONNECT: qemu:///session
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: vicaya/qeminga
           ref: ${{ needs.verify.outputs.target_rev }}
@@ -165,7 +165,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TARGET_REV"
           test "$(uname -m)" = "$ARCH"
           test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: candidate-kvm-${{ inputs.arch }}
           path: candidate
@@ -195,7 +195,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libvirt-kvm-smoke-${{ inputs.arch }}
           path: ${{ env.OUT }}/

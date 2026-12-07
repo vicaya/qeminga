@@ -8,6 +8,13 @@ semantic versioning.
 
 ### Security
 
+- `serde_json` 1.0.151 → 1.0.157 in `Cargo.lock` and `fuzz/Cargo.lock` for
+  RUSTSEC-2026-0649 (`RawValue` deserialization from `Map` skips JSON
+  validation) and RUSTSEC-2026-0650 (`Value` parsing stack overflow via
+  `$serde_json::private::RawValue`).
+- `pin-project-lite` 0.2.17 → 0.2.19 in `Cargo.lock` and `fuzz/Cargo.lock`
+  (replacing yanked 0.2.17 with 0.2.19's macro-parsing and drop-guarantee
+  fixes).
 - CVM first-release disclosure boundaries and single-freezer guidance
   (design §4.2, §4.4, §4.5, §5.9, AC27, T6.9, #53):
   - `packaging/README.md` now installs `packaging/config-data-protection.toml`

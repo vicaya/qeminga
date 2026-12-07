@@ -50,7 +50,7 @@ jobs:
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -77,7 +77,7 @@ jobs:
             --binary target/release/qeminga --arch "$ARCH" --source-sha "$GITHUB_SHA" \
             --version "$version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --runner "$RUNNER_LABEL"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: candidate-${{ inputs.arch }}
           path: candidate/
@@ -95,14 +95,14 @@ jobs:
       OUT: ${{ github.workspace }}/libvirt-tcg-out
       IMAGE_CACHE: ${{ github.workspace }}/libvirt-tcg-image-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The runner is a native ${{ inputs.arch }} machine
         run: |
           test "$(uname -m)" = "${{ inputs.arch }}"
           test "$RUNNER_ARCH" = "${{ inputs.runner_arch }}"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: candidate-${{ inputs.arch }}
           path: candidate
@@ -111,7 +111,7 @@ jobs:
       - name: Guest image cache key
         id: image
         run: echo "key=$(scripts/ci/libvirt-tcg-smoke.sh image-key "$ARCH")" | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ env.IMAGE_CACHE }}
           key: ${{ steps.image.outputs.key }}
@@ -146,7 +146,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libvirt-tcg-smoke-${{ inputs.arch }}
           path: ${{ env.OUT }}/

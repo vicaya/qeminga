@@ -58,7 +58,7 @@ jobs:
     outputs:
       code: ${{ steps.classify.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -84,7 +84,7 @@ jobs:
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install pinned toolchain (rust-toolchain.toml)
@@ -108,7 +108,7 @@ jobs:
             --binary target/release/qeminga --arch x86_64 --source-sha "$GITHUB_SHA" \
             --version "$version" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --runner ubuntu-24.04
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: candidate-kvm-hosted-x86_64
           path: candidate/
@@ -132,7 +132,7 @@ jobs:
           mkdir -p -m 0700 "$out"
           echo "OUT=$out" >> "$GITHUB_ENV"
       - id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The runner is a native x86_64 machine
@@ -158,7 +158,7 @@ jobs:
             echo "::error::/dev/kvm is not readable and writable by $(id -un) after udev workaround"
             exit 1
           }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: candidate-kvm-hosted-x86_64
           path: candidate
@@ -168,7 +168,7 @@ jobs:
       - name: Guest image cache key
         id: image
         run: echo "key=kvm-hosted-$(scripts/ci/libvirt-kvm-smoke.sh image-key "$ARCH")" | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ env.IMAGE_CACHE }}
           key: ${{ steps.image.outputs.key }}
@@ -233,7 +233,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
         if: always() && steps.prep_out.outcome == 'success' && steps.ensure_result.outcome == 'success' && steps.stage_evidence.outcome == 'success' && steps.stage_evidence.outputs.dir != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libvirt-kvm-hosted-x86_64
           path: ${{ steps.stage_evidence.outputs.dir }}/
